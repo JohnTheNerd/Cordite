@@ -1,0 +1,11 @@
+# Enable this timer instead of enabling cordite.service directly.
+[Unit]
+Description=Start Cordite in the background at boot
+
+[Timer]
+OnBootSec=10s
+AccuracySec=1s
+Unit=cordite.service
+
+[Install]
+WantedBy=timers.target

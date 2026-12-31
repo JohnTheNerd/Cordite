@@ -1,0 +1,72 @@
+name: SM86 releases
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test the standalone Linux executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/cuda.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  $RUNNER_TEMP/cuda.deb" | sha256sum -c -
+          sudo dpkg -i "$RUNNER_TEMP/cuda.deb"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-13-1 cuda-nvml-dev-13-1 \
+            cuda-cudart-dev-13-1 libcublas-dev-13-1 cmake ninja-build g++ libboost-dev \
+            nlohmann-json3-dev libvalijson-dev libtomlplusplus-dev libpcre2-dev liburing-dev \
+            libssl-dev zlib1g-dev nasm pkg-config
+          export CUDAToolkit_ROOT=/usr/local/cuda-13.1
+          export PATH="$CUDAToolkit_ROOT/bin:$PATH"
+          scripts/static.sh
+          cmake --preset sm86 -DCUDAToolkit_ROOT="$CUDAToolkit_ROOT" -DCORDITE_STATIC=ON
+          cmake --build --preset sm86 --target cordite unit check_compression check_automatic check_hub check_protocol -j 2
+          ctest --preset sm86 --output-on-failure
+          python3 tests/api_contracts.py build/sm86/check_protocol --strict
+          scripts/standalone.sh
+          scripts/source.sh > dist/Cordite.tar.gz
+          python3 scripts/check_release.py dist/Cordite.tar.gz --tracked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sm86-linux
+          path: |
+            dist/cordite-linux-x86_64-sm86
+            dist/Cordite-relink.tar.gz
+            dist/Cordite.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sm86-linux
+      - name: Publish the exact tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(Cordite.tar.gz cordite-linux-x86_64-sm86 Cordite-relink.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "sm86-$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Cordite SM86 · ${GITHUB_SHA:0:12}" --generate-notes "${files[@]}" SHA256SUMS

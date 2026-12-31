@@ -1,0 +1,32 @@
+# System unit. Edit the account and paths before installing. See docs/DEPLOYMENT.md.
+[Unit]
+Description=Cordite Qwen4 inference on two RTX 3090s
+Wants=network-online.target
+After=network-online.target sglang.service
+RequiresMountsFor=/opt/cordite
+StartLimitIntervalSec=15min
+StartLimitBurst=3
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=cordite
+WorkingDirectory=/opt/cordite
+Environment=CUDA_VISIBLE_DEVICES=0,1
+EnvironmentFile=-/etc/cordite.env
+ExecStart=/usr/bin/bash scripts/idle.sh build/sm86/cordite serve --config local.toml --warm
+Restart=on-failure
+RestartPreventExitStatus=75
+RestartSec=10s
+TimeoutStartSec=15min
+TimeoutStopSec=90s
+MemoryHigh=28G
+MemoryMax=29G
+MemorySwapMax=0
+LimitCORE=0
+LimitMEMLOCK=infinity
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

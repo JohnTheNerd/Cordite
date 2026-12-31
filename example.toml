@@ -1,0 +1,60 @@
+model = "data/qat"
+# For the Hugging Face download in README.md, set model = "data/combined"
+# and remove the engrams path below.
+# Set engram_format to "fp8" to read packed rows from model alone.
+engram_format = "bf16"
+engrams = "data/bf16"
+# Host row payload budget. Missing rows are read from the checkpoint.
+# With FP8 and --warm, 19532 MiB holds every row. Allow extra RAM for
+# metadata and the rest of the process. See docs/DEPLOYMENT.md.
+# With BF16, --warm, 27136 MiB and hot_mib = 0, the full table uses
+# lossless CPU compression by default. Smaller budgets remain disk-backed.
+# engram_compress = false  # Keep the partial cache at the maximum budget.
+cache_mib = 256
+
+[server]
+bind = "127.0.0.1"
+port = 5000
+name = "qwen4-35b-a3b"
+aliases = []
+# Set false to accept only the name and aliases advertised by /v1/models.
+accept_any_model_name = true
+# Share omitted-salt prompts only on a trusted server. An empty salt bypasses reuse.
+prefix_cache = false
+effort = "off"
+# Waiting threshold equals slots. An omitted output limit uses remaining context.
+slots = 8
+require_key = false
+vision = false
+# Allow aggregate pressure to switch all lanes to E5M2 until idle.
+long_kv = false
+# Fast prefill on CUDA peers. Set false for the scalar fallback.
+tensor_core = true
+# Optional hot rows with long_kv. Fixed budgets use up to 670 MiB per
+# GPU with Tensor Core prefill or 3341 MiB with scalar prefill.
+# Set hot_mib = "auto" for RAM promotion and extra VRAM on NVLink.
+# "device" opts into mapping a fully warmed FP8 host table for GPU lookup.
+# This pins the full 19.07 GiB payload. See docs/SERVING.md before enabling.
+hot_mib = 0
+# Exclusive placement with a fixed budget. Requires NVLink.
+shard_hot = false
+# Optional execution experiments. See docs/SERVING.md for trade-offs.
+# Restrict a mapped FP8 GPU row cache to the short-context pool.
+pool_only = false
+# Reserve 484 MiB of that pool for static prefill layouts.
+prepare_prefill = false
+# Share expert reads across speculative verification positions.
+group_verify = false
+# Assign a warp per verification position in the residual mixer.
+stripe_mix = false
+# Keep query values in registers during single-stream index scans.
+scan_index = false
+# Load multiple score stripes before exact block selection.
+batch_select = false
+# Split original and projected MTP embedding tables across NVLink peers.
+shard_draft = false
+# Publish compact score tiles directly to mapped host memory.
+direct_top = false
+remote_images = false
+image_hosts = []
+search = false

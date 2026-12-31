@@ -1,0 +1,37 @@
+name: CPU and source checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libboost-dev nlohmann-json3-dev libvalijson-dev \
+            libtomlplusplus-dev libpcre2-dev libcurl4-openssl-dev liburing-dev libavcodec-dev \
+            libavutil-dev libswscale-dev libssl-dev python3-numpy python3-pil
+      - name: Check the source archive
+        run: |
+          scripts/source.sh > "$RUNNER_TEMP/Cordite.tar.gz"
+          python3 scripts/check_release.py "$RUNNER_TEMP/Cordite.tar.gz" --tracked
+          tar -xzf "$RUNNER_TEMP/Cordite.tar.gz" -C "$RUNNER_TEMP"
+      - name: Build and test the extracted source
+        run: |
+          cd "$RUNNER_TEMP/Cordite"
+          cmake --preset cpu
+          cmake --build --preset cpu -j 2
+          ctest --preset cpu --output-on-failure
+          /usr/bin/python3 tests/api_contracts.py build/cpu/check_protocol --strict
+          /usr/bin/python3 tests/release_unit.py
+          /usr/bin/python3 tests/stitch_engrams.py
+          /usr/bin/python3 tests/engram_profile.py
+          /usr/bin/python3 scripts/benchmark_summary.py --check
+          for script in scripts/*.sh tests/*.sh; do bash -n "$script"; done
+          scripts/source.sh > "$RUNNER_TEMP/repacked.tar.gz"
+          cmp "$RUNNER_TEMP/Cordite.tar.gz" "$RUNNER_TEMP/repacked.tar.gz"

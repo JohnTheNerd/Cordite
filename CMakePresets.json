@@ -1,0 +1,9 @@
+{
+ "version": 6,
+ "configurePresets": [
+  {"name":"sm86","generator":"Ninja","binaryDir":"${sourceDir}/build/sm86","cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}},
+  {"name":"cpu","inherits":"sm86","binaryDir":"${sourceDir}/build/cpu","cacheVariables":{"CORDITE_CUDA":false}}
+ ],
+ "buildPresets":[{"name":"sm86","configurePreset":"sm86"},{"name":"cpu","configurePreset":"cpu"}],
+ "testPresets":[{"name":"sm86","configurePreset":"sm86"},{"name":"cpu","configurePreset":"cpu"}]
+}
