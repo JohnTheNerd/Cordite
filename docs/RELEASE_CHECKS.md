@@ -11,7 +11,7 @@
 Record the checkpoint, engram source and execution settings before
 comparing results. See the [warm BF16 profile](DEPLOYMENT.md#warm-bf16-profile),
 the [measured FP8 profile](DEPLOYMENT.md#measured-fp8-profile)
-and [earlier BF16 engram results](BENCHMARKS.md#quality-and-agent-results).
+and [BF16 engram quality results](BENCHMARKS.md#quality-and-agent-results).
 
 For checks that start a GPU model, use an authorized idle window with the
 other server stopped. Do not interrupt an active server. Use one GPU
@@ -164,19 +164,19 @@ request built-in search.
   cases with typed arguments and progress labels, two synthetic result
   turns, and nine retrievals near 8K, 16K and 32K tokens. The requested
   record changes value and appears at 10%, 50% or 90% of the filler.
-- `--reference` accepts JSON lines from an earlier isolated
+- `--reference` accepts JSON lines from an isolated
   [context_http run](#context-and-verification-profiling) or a JSON
   array of those records. The example extracts the synthetic reference
-  from the December 31 compressed BF16 run with adaptive drafts.
+  from the compressed BF16 run with adaptive drafts.
   Match the draft policy and isolate requests for a seeded replay.
-  Switching to full drafts can change both the digest and MTP counters. For the December 29 FP8 run
-  use `scripts/benchmark_summary.py --reference` and the matching FP8
+  Switching to full drafts can change both the digest and MTP counters.
+  For the FP8 profile use `scripts/benchmark_summary.py --reference` and the matching FP8
   checkpoint and [profile](DEPLOYMENT.md#measured-fp8-profile) with
   full drafts, `presence_top = false` and `group_decode = false`.
   Different hardware, kernels or sampling defaults can change answers.
   The client compares the nine 1K, 8K and 16K cases,
   checking message digests, token counts and MTP counters. Tool IDs
-  are excluded. Matching an earlier build tests for changes in behavior.
+  are excluded. A match checks repeatability on these fixtures.
 - `--arc` uses [ARC-Challenge rows 0–99](#arc-and-continuation-comparison)
   with a 1,536-token cap. `--gsm8k` uses the first 25 rows of the
   [GSM8K main test split](https://huggingface.co/datasets/openai/gsm8k/blob/740312add88f781978c0658806c59bc2815b9866/main/test-00000-of-00001.parquet)
@@ -543,9 +543,11 @@ search functions. This changes the rendered schema. Report the runs
 separately. The original best-effort suite still fails if a generated
 call violates the client contract.
 
-`tool_numerics` checks two histories. The fixed [SM86 case](RESEARCH.md#tool-arguments-at-a-prefill-boundary--2026-12-28)
-must reproduce the object opener selected by both Transformers checkpoints
-for prefill lengths 892 through 900. The second history comes from fresh
+`tool_numerics` checks two histories. The fixed [SM86 case](RESEARCH.md#tool-arguments-at-a-prefill-boundary)
+must select the object opener (token 4754) for prefill lengths 892
+through 900. This is a fixed regression expectation. The independent
+[BF16 and QAT references](RESEARCH.md#numerical-agreement-with-transformers)
+can disagree on that token. The second history comes from fresh
 generation and can land at a different position. It must agree across
 its own nine splits. Both checks reject divergence in preceding tokens.
 Report raw inference separately from client conformance and throughput.
@@ -740,7 +742,7 @@ Divide 49,152 by the sum of server-reported times to first token.
 The first round includes graph capture and cache misses. The reported warm rate is
 the median of the next three rounds. Check the separate replay,
 interleaving, prefix and KV switch tests before accepting the result.
-The switch check now sends 262,144 actual input tokens and one output
+The switch check sends 262,144 actual input tokens and one output
 token, then waits for idle BF16 before comparing the short answer.
 
 ### HTTP throughput
@@ -813,7 +815,7 @@ that disagree with each native build. Top-one reference rows cannot provide
 full-distribution KL or establish numerical equivalence. Keep the fixture
 revision, model, precision settings and server version with the result.
 
-## Historical workload
+## Fixed 384-token workload
 
 ~~~sh
 scripts/guarded.sh python3 tests/release.py historical --cache-mib 18432 --hot-mib 1024 --warm
@@ -821,8 +823,8 @@ scripts/guarded.sh python3 tests/release.py historical --cache-mib 18432 --hot-m
 
 Use this profile only if 18 GiB of host rows plus overhead fit. Each of
 two passes warms up with 96 tokens, then measures three 16,384-ID arrays,
-eight writing prompts and eight code prompts, following the earlier
-dual-3090 workload. The six greedy requests per category come last.
+eight writing prompts and eight code prompts. The six greedy requests
+per category come last.
 Each completion forces 384 tokens. The benchmark pools server decode time
 for tokens 2–384. Fresh salts prevent KV reuse. The native prefill timer
 measures time to first token. The SGLang client used prefill_latency.
@@ -1119,7 +1121,7 @@ No tool executes and the output contains only counters and digests.
 
 For the [RAM comparison](BENCHMARKS.md#host-ram-and-engram-speed), use
 the same release binary and the [FP8 execution switches](DEPLOYMENT.md#measured-fp8-profile).
-For the historical partial-cache BF16 trials set `engram_compress = false`
+For the partial-cache BF16 trials set `engram_compress = false`
 explicitly. Use the combined checkpoint, `engram_format = "bf16"`, no
 `engrams` key, `hot_mib = 0` and `pool_only = false`. Use loopback,
 no built-in search and no other clients. Keep eight slots, full context,
@@ -1192,8 +1194,8 @@ limits before running the same workload on an isolated worker.
 For the [shorter loader trials](BENCHMARKS.md#bf16-prefill-read-experiments),
 use the BF16 settings, two memory budgets, cold file checks and driver
 above. Use the original combined checkpoint for all trials. Record file
-alignment if you use a newer export. Build with liburing available and
-check that the new counters increase together during wide prefill.
+alignment when comparing exports. Build with liburing available and
+check that the I/O counters increase together during wide prefill.
 Compare each option with the standard loader from the same build.
 
 In the example above replace `run` with `prefill_reads` in the import
@@ -1239,8 +1241,8 @@ Keep the full model on the first NVMe. Use `--engrams-only` as described
 in the [export instructions](../README.md#copy-the-bf16-table-to-a-second-drive)
 on a separate NVMe. Verify the combined and split configurations with
 the [CPU checks](#checking-the-engram-source). Record both drive types,
-filesystem block sizes and direct I/O alignment. The original combined
-export in this measurement predates the aligned writer.
+filesystem block sizes and direct I/O alignment. The measured combined
+export has unaligned payloads. The separate copy uses aligned payloads.
 
 Repeat the 30-request `prefill_reads` trial above in the following order.
 Keep all other settings fixed, including `hot_mib = 0`, standard graph
@@ -1508,7 +1510,7 @@ for i in $(seq 0 71); do
 done
 ~~~
 
-The follow-up sweep alternated GPU encoding checks with mapped and
+The 256-seed sweep alternates GPU encoding checks with mapped and
 device decoding. This is a correctness test. Do not use synthetic
 boundary inputs to estimate typical compression ratios or latency.
 
@@ -1586,7 +1588,7 @@ done
 
 ### Paired engram checks
 
-For the December 30 comparison, create two configs pointing to the
+To isolate engram precision, create two configs pointing to the
 same QAT and original BF16 directories. Change only `engram_format`.
 Use the same binaries for each pair. Keep the source directories
 available to run the original full Transformers reference.
@@ -1616,7 +1618,7 @@ available to run the original full Transformers reference.
   Use the [BFCL protocol](#berkeley-multi-turn-tool-use) and leave the
   sampling seed unset. Check the complete category ID sets and use
   the first 50 IDs per category sorted by SHA-256 of the full case
-  name for the matched subset. Pair with the earlier results by ID.
+  name for the matched subset. Pair with the BF16 results by ID.
   Resample episodes within category with seed 1230, 10,000 draws.
   All reported intervals use the 2.5th and 97.5th percentiles.
 
@@ -1702,7 +1704,7 @@ each ID from 0 to 199 once. The length counter counts Chat replies
 whose finish reason was `length`. Compare with the scheduler's
 `length_limited` count to include capped responses that also emitted
 completed calls and therefore finished with `tool_calls` in Chat.
-The previous 307/800 run used temperature zero. Changing both generation
+The guided 307/800 run used temperature zero. Changing both generation
 policy and build prevents attributing a score difference to either alone.
 The adapter restricts dispatch to public methods of the episode's in-memory simulators with
 literal arguments. It never runs generated Python or live tools.
@@ -1768,8 +1770,8 @@ head. The native head returns FP32. Differences include rounding,
 routing, attention and recurrence implementations. Do not extrapolate
 these short contexts to sparse attention or long-context KV.
 
-For the second pair of non-overlapping continuations in the research log,
-add --prefix 1536 --count 256. Use the same source tree for both runs.
+For a second pair of non-overlapping continuations, add
+`--prefix 1536 --count 256`. Use the same source tree for both runs.
 The native API reports the request's actual KV storage as
 meta_info.kv_storage on the final /generate response. The release harness
 checks this field before accepting the historical and retrieval results.

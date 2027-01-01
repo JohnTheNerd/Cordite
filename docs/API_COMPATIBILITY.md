@@ -1,6 +1,6 @@
-# API compatibility audit
+# API compatibility
 
-Reviewed 2026-12-29. Cordite offers local inference through a subset of the
+Cordite offers local inference through a subset of the
 Anthropic Messages and OpenAI text APIs. A successful request can still
 ignore a setting. Remaining gaps include forced client tool selection, hosted
 conversation state, adaptive reasoning budgets and full schema support.
@@ -9,18 +9,17 @@ For setup and supported examples see [Serving](SERVING.md). Use the
 [diagnostic counters](SERVING.md#diagnosing-a-messages-request) to
 distinguish a validation error from a completed turn with no answer.
 
-**December 31 serving update.** Eligible MTP requests now default to
-adaptive draft coverage. This is independent of reasoning effort.
+Eligible MTP requests default to adaptive draft coverage,
+independently of reasoning effort.
 A fixed seed can produce a different response when coverage or
 concurrency changes. For [Cordite-specific controls](SERVING.md#decode-scheduling)
 use the Chat Completions request body or native `sampling_params`.
-The SDK inventory below retains its original scope.
 
 ## What to check first
 
 | Client assumption | Current behavior | Integration advice |
 |---|---|---|
-| A turn can end with new system instructions | Messages now keeps text reminders after a user or tool result at their original position. Empty histories and system instructions alone fail with `request_no_turn`. | Preserve roles and order. Send the actual user turn, including any tool results. |
+| A turn can end with new system instructions | Messages keeps text reminders after a user or tool result at their original position. Empty histories and system instructions alone fail with `request_no_turn`. | Preserve roles and order. Send the actual user turn, including any tool results. |
 | A successful response has visible text | Thinking and tool output consume the same total allowance as the answer. The entire budget can go to thinking. | Check the stop reason, content block types and `cordite_messages_empty_limit_total`. Use explicit direct mode for tasks that do not need reasoning. |
 | A client can require one tool or forbid parallel calls | Forcing ordinary client functions is unsupported. All three APIs support limiting a response to one call. | Check the number of calls and their names before any side effect. Run client functions in the client. |
 | Asking for a JSON schema guarantees JSON | Messages, Chat and Responses support a limited JSON grammar. | Validate responses independently. Check the [supported schema subset](SERVING.md#structured-output). |
@@ -156,8 +155,7 @@ do not test transport framing, a gateway or model accuracy.
 The test runner's `--strict` switch adds six compatibility tests. It
 does not set a function's `strict` flag or change live sampling. See
 [tool schema handling](SERVING.md#tools-and-structured-output) for request behavior. CPU CI
-runs this mode. The original strict run identified 11 failed assertions
-across these cases. Each now has a regression check.
+runs this mode.
 
 ```sh
 python3 tests/api_contracts.py build/cpu/check_protocol --strict
@@ -166,17 +164,16 @@ python3 tests/api_contracts.py build/cpu/check_protocol --strict
 | Checks | Behavior verified |
 |---:|---|
 | 3 | Single-call controls stop at the first tool in all three APIs. |
-| 1 | Earlier Chat chunks have a null usage field when enabled. |
+| 1 | Non-final Chat chunks have a null usage field when enabled. |
 | 4 | Responses includes tool settings, reasoning token counts, cache writes and text event logprobs arrays. |
 | 1 | A successful Responses search has a search item. |
 | 2 | Messages suppresses omitted thinking and enforces a supported output schema. |
 
 ## Offline observations
 
-The 58 cases were rerun on December 31 with the combined checkpoint
-tokenizer. The 36 regression tests also passed with both the temporary
-vocabulary and the checkpoint tokenizer. The SDK inventory above
-remains a December 29 source snapshot.
+The 36 regression tests passed with both the temporary vocabulary
+and the combined checkpoint tokenizer. The 58 observations below
+use the checkpoint tokenizer.
 
 The [audit script](../tests/api_audit.py) drives the [protocol test executable](../tests/protocol.cpp)
 with 58 synthetic requests, the checkpoint tokenizer, scripted token sequences
@@ -210,9 +207,6 @@ checking where its value goes in the source.
 | 51–55 | Legacy Completions returned one generated string for echo, best-of and suffix. A prompt batch and multiple choices failed. |
 | 56–58 | No handlers for POST to `/v1/responses/input_tokens`, `/v1/responses/compact` or `/v1/messages/batches`. |
 
-On a before/after comparison of the reminder change, three of the 58
-observations changed. Case 1 had returned `request_last_role`. Cases 2
-and 3 had returned that same code and now distinguish missing input.
 The separate protocol assertions cover reminder order, expiry, the
 post-tool path, a forced mock search, linked result IDs, replay, budgets,
 stream boundaries and client-side function isolation.
@@ -407,18 +401,3 @@ and OpenAI prompt cache settings do not determine local retention.
 [Local prefix reuse](SERVING.md#automatic-prefix-caching) is configured
 separately. Local cached-token and throughput metrics cannot be used
 as provider billing records.
-
-## Recommended implementation order
-
-| Priority | Work | Acceptance test |
-|---|---|---|
-| 1 | Extend required and named client choices beyond the current explicit rejection. | Feed zero, one and two calls through all three routes. No disallowed call reaches JSON or a delta. No client function runs on the server. |
-| 1 | Extend schema support to tool-enabled turns and additional schema keywords. | Check omission in JSON and every event. With a requested object, the plain-text fixture must fail or produce valid JSON. Keep client output limits and sampling intact. |
-| 1 | Prevent silent loss of history. | Reject unsupported conversation references consistently and verify tool errors, replay and reminder order against synthetic multi-turn histories. |
-| 2 | Improve search fidelity, stream compatibility and usage accounting. | Reconstruct success, failure, cancellation and budget exhaustion with both SDKs and a mock provider. Link search IDs, expose only real sources and never invent citations. |
-| 2 | Cover evolving client input. | Compare SDK request types at each upgrade. Exercise deferred tools, media, versioned search, output controls and context edits through a test gateway. |
-| 3 | Keep hosted state, batch, file, audio and container APIs explicitly scoped. | Advertise only supported routes. Test that unsupported operations cannot be mistaken for stored or queued work. |
-
-The priority order reflects risk to a client that trusts a successful
-response. It does not imply that a particular client sent every field or
-that a hosted feature should be enabled by default.

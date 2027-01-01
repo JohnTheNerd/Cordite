@@ -7,7 +7,7 @@ explains how those features share a single process.
 
 See the [optimization catalog](docs/PERFORMANCE.md#optimization-catalog) for the implementation and measured effects.
 
-## What shipped
+## Features and constraints
 
 | Goal | Current implementation | Evidence |
 |---|---|---|
@@ -20,14 +20,15 @@ See the [optimization catalog](docs/PERFORMANCE.md#optimization-catalog) for the
 
 ## How to judge a change
 
-The [sustained decode test](docs/BENCHMARKS.md#sustained-single-stream-decode)
-uses raw completions with 2,048 forced tokens per request. The
-adaptive BF16 build reached **233.36 tokens/s for writing** and
-**348.59 for code** at the median across three passes, clearing
-the original targets of 200 and 300. The earlier run reached 202.79
-and 291.64. Use [normal chat timing](docs/BENCHMARKS.md#longer-reply-checks)
-to assess completion time and [multi-client throughput](docs/BENCHMARKS.md#eight-clients-on-the-live-bf16-service)
-to assess concurrent load. The nine-burst rate fell 5.0% in the rerun.
+Use the [sustained decode test](docs/BENCHMARKS.md#sustained-single-stream-decode)
+for a single stream. The targets are 200 tokens/s for writing and 300
+for code with 2,048 forced output tokens. The warm BF16 profile reaches
+233.36 and 348.59 at the median across three passes. Also measure
+[time to a finished answer](docs/BENCHMARKS.md#longer-reply-checks)
+and [concurrent throughput](docs/BENCHMARKS.md#eight-clients-on-the-live-bf16-service).
+They can move in opposite directions. In the [BF16 comparison](docs/BENCHMARKS.md#bf16-decode-profiles)
+the adaptive profile gained 49.8% in direct code decode and lost 5.0%
+in simultaneous eight-client decode.
 
 1. **Check correctness first.** Compare token IDs, packed weights, row
    addresses, cache behavior and rollback. Test changes to floating-point
@@ -44,29 +45,23 @@ to assess concurrent load. The nine-burst rate fell 5.0% in the rerun.
    cancellation, tool-result turns and reuse across growing prompts.
    Use synthetic inputs and mock external services.
 
-## Open questions
+## Limits of the evidence
 
-- Can repeated sampled BFCL runs isolate the effect of engram precision?
-  The [paired choice and distribution tests](docs/BENCHMARKS.md#what-changes-with-the-engram-table)
-  isolate the table. The two sampled agent runs also differ in build
-  and cache settings.
-- Can the [December 29 FP8 decode gains](docs/BENCHMARKS.md#sampled-throughput-with-three-kernel-changes)
-  survive an interleaved comparison while recovering the observed prefill loss?
-- Can two eligible decoders improve on the [measured two-client dip](docs/BENCHMARKS.md#when-does-mtp-switch-off)
-  without increasing either caller’s time to first token?
-- How do the [single-stream RAM results](docs/BENCHMARKS.md#host-ram-and-engram-speed)
-  change under mixed traffic, slower storage and systems without NVLink?
-- How reliably can the model retrieve multiple independent records over
-  the full window with less repetitive input?
+| Decision | What to check on your workload |
+|---|---|
+| Choose an engram format | [Paired choice and distribution tests](docs/BENCHMARKS.md#what-changes-with-the-engram-table) isolate the table. Sampled agent runs also vary in build, cache and random draws. |
+| Tune for long context | The [FP8 kernel comparison](docs/BENCHMARKS.md#sampled-throughput-with-three-kernel-changes) shows faster decode and slower prefill. Interleave controls to check sensitivity to run order. |
+| Enable two-client batching | Compare [predictable and varied output](docs/BENCHMARKS.md#copying-and-two-client-batching) and measure each caller’s latency. |
+| Size a partial host cache | [Single-stream timings](docs/BENCHMARKS.md#host-ram-and-engram-speed) depend on storage, workload and topology. Test concurrent misses. |
+| Use the full context window | [Retrieval](docs/BENCHMARKS.md#full-window-retrieval) covers one record in repetitive text. Measure multiple independent records on representative documents. |
 
-## Earlier design references
+## Design references
 
-The original roadmap identified the following techniques for investigation.
-The [experiment log](docs/RESEARCH.md) records outcomes and discarded
-approaches. See the [QEngine review](docs/QENGINE.md) for a separate
-source comparison.
+These sources describe related techniques. See [Cordite’s measurements](docs/RESEARCH.md)
+for the implementations evaluated here and the [QEngine comparison](docs/QENGINE.md)
+for differences in precision and scheduling.
 
-| Project | Ideas to evaluate |
+| Project | Related techniques |
 |---|---|
 | [Strata](https://github.com/Niko1221/Strata/blob/main/docs/HOW_IT_WORKS.md) | Prompt lookup drafting, adaptive execution and reducing unnecessary verification |
 | [Strata dual-3090](https://github.com/q8atnight/strata-dual-3090/blob/main/dual3090/README.md) | NVLink workload splitting, recurrent prefill parallelism and exactness gates |

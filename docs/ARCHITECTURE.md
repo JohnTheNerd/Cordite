@@ -149,10 +149,10 @@ only that span. For each host-fed prefill graph the planner probes the
 cache, sorts misses by logical shard and row, coalesces duplicates and
 groups neighboring offsets starting in the same 4 KiB page. A final
 row can cross that boundary. The [reader](../src/engram_io.cpp) rounds
-the covering range to 512-byte units. New single-directory exports
+the covering range to 512-byte units. Single-directory exports
 keep the table in separate shards with page-aligned payload starts.
-Each BF16 row is naturally aligned within them. Earlier unaligned
-exports are supported.
+Each BF16 row is naturally aligned within them. The reader also handles
+unaligned exports.
 
 Only the scheduler commits cache entries, in the original token order.
 This keeps hit counts and eviction order independent of completion
@@ -373,8 +373,8 @@ the next step needs full logits. For parameters with an unambiguous
 object or array type, the first non-whitespace token must begin the
 appropriate JSON container. Its contents use normal sampling.
 
-Each ready group of three through eight slots now uses one independent
-target graph. Six and seven previously took two replays. Both KV
+By default, three to eight ready decoders share one independent
+target graph. With `batch_pair` the same rule applies to pairs. Both KV
 layouts support these widths. On the host,
 each slot hashes its own token and two predecessors. The reader pool
 handles the whole batch together and coalesces matching BF16 rows.
@@ -391,7 +391,7 @@ weighted sum retains its original order. The list fits inside the
 existing gate/up scratch buffer. With `group_verify`, verification uses
 the same kernel with only the live two to five positions. With
 `group_decode`, four through seven independent rows use it too.
-Prefill and host transport keep their previous paths. See the [profile and
+Prefill and host transport use separate paths. See the [profile and
 numerical checks](DECODE_PROFILE.md#grouped-expert-results).
 
 One prefill chunk can run before other jobs resume. A large prefill can

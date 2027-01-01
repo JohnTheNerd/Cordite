@@ -45,6 +45,20 @@ removed. For a serving issue include route, streaming mode, concurrency,
 token budget, cache-hit count and whether vision or tools were involved.
 See [security reporting](SECURITY.md) before sharing logs.
 
+## Documenting features and optimizations
+
+Describe what the feature does, why it helps and when it runs. State
+whether it is automatic, opt-in or available only in a test binary.
+Link to the setting, observable behavior and fallback. Group comparisons
+by workload and name the configuration on each side. Include regressions,
+memory costs and effects on output alongside speedups. Keep dates and
+revision IDs where they identify benchmark inputs or source versions.
+
+Update the [optimization catalog](docs/PERFORMANCE.md#optimization-catalog)
+and link to the relevant [measurement](docs/BENCHMARKS.md) or
+[implementation evidence](docs/RESEARCH.md). If several changes were
+measured together, attribute the result to the combination.
+
 ## Reporting measurements
 
 For new results include the command, sample size, stop policy, seed,

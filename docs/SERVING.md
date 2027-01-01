@@ -37,7 +37,7 @@ the default in [example.toml](../example.toml). Use the port you started.
 | Client question | Where to look |
 |---|---|
 | How do I send chat, Messages or raw tokens? | [Examples](#client-examples) and [routes](#routes) |
-| Which provider options are ignored or rejected? | [API compatibility audit](API_COMPATIBILITY.md) |
+| Which provider options are ignored or rejected? | [API compatibility](API_COMPATIBILITY.md) |
 | Which settings does the server fill in? | [Thinking, direct answers and sampling](#sampling-and-controls) |
 | Why did the answer stop during thinking? | [Output length](#output-length) |
 | Can I send tools, structured output or images? | [Tools and structured output](#tools-and-structured-output) and [vision](#images) |
@@ -322,9 +322,8 @@ to zero. The server also accepts `seed`, stop strings and `stop_token_ids`.
 ### Output length
 
 Omit the output limit to let the model finish naturally within the
-remaining context. The HTTP server no longer uses `default_max_tokens`.
-Remove that obsolete key from old configurations. The CLI still has its
-own [generation controls](CLI.md).
+remaining context. The HTTP server does not use `default_max_tokens`.
+The CLI has separate [generation controls](CLI.md).
 
 To set a ceiling, send one positive integer up to 1,048,576. If several
 are present, the server uses the first non-null field in this order.
@@ -609,7 +608,7 @@ Use `slots` to set the active limit from one through eight. Clients
 waiting for a slot do not widen the decode batch. For example, ten
 simultaneous arrivals at an idle eight-slot server can leave two waiting
 even with plenty of free KV space. See the [live width sweep](BENCHMARKS.md#when-does-mtp-switch-off)
-and [earlier ten-client trial](BENCHMARKS.md#concurrency-on-two-rtx-3090s-with-nvlink).
+and [ten-client test with a 24 GiB host cache](BENCHMARKS.md#concurrency-on-two-rtx-3090s-with-nvlink).
 
 The waiting threshold equals `slots`. With eight active and eight
 waiting, the next generation receives HTTP 429 with
@@ -760,7 +759,7 @@ Engram row caching is independent of this setting.
 
 On two SM86 cards with CUDA peer access, `serve` and graph-based
 `generate` select Tensor Core prefill by default. NVLink is preferred.
-Use `--scalar-prefill` to reproduce the previous path, or set
+Use `--scalar-prefill` to select the scalar path, or set
 `tensor_core = false` under `[server]` for the server. The explicit
 `--tensor-core` switch re-enables it. The host transport uses scalar
 execution. The eager diagnostic path stays scalar.
@@ -791,7 +790,7 @@ Use `/server_info` to check the current mode and measure actual usage.
 The regular INT4/INT5 weights, selected engram source, KV selection
 and FP32 accumulation policy stay in place. Tensor Core projection
 and reduction order can affect logits and sampled text. See
-[the paired measurements](RESEARCH.md) for observed differences.
+[the paired measurements](RESEARCH.md#paired-quality-results) for observed differences.
 
 When `--long-kv` is enabled, the 8,192-row plan borrows 2,671 MiB of
 the unused backing store on each card. This leaves **670 MiB per
@@ -1059,8 +1058,10 @@ BF16 row size.
 The [warm BF16](DEPLOYMENT.md#warm-bf16-profile) and
 [measured FP8](DEPLOYMENT.md#measured-fp8-profile) configurations
 combine several of these options. They apply to the HTTP server.
-Omitted boolean keys in this table default to false in manual TOML. Automatic serving selects several of them. Restart to change
-them. Measure each one separately with representative prompts. Check
+In manual TOML, `presence_top` and `group_decode` default to true.
+The other booleans in this table default to false. See the
+[profile comparison](PERFORMANCE.md#profile-switches) for automatic
+serving and benchmark settings. Restart the server to change them. Measure each one separately with representative prompts. Check
 [the single-stream test](RELEASE_CHECKS.md#single-stream-execution-check)
 for the GPU comparison procedure.
 
@@ -1070,7 +1071,7 @@ for the GPU comparison procedure.
 | `prepare_prefill` | Prepare 304 MiB of mixer matrices and 180 MiB of attention input matrices per GPU in the short Tensor Core plan. This reduces the maximum in-pool row cache from 670 to 186 MiB per GPU. |
 | `shard_draft` | With NVLink, store the original BF16 embeddings and their scalar draft projections across both GPUs. Remote token reads use peer memory. Without NVLink each rank retains a full original table. |
 | `group_verify` | Group repeated experts across the two to five target positions of a speculative step when using expert parallelism. This adds one collection kernel per layer. |
-| `group_decode` | Defaults to true. Group repeated experts for four to seven independent rows as well. Eight already use grouping. |
+| `group_decode` | Defaults to true. Group repeated experts for four to seven independent rows as well. Eight rows use grouping regardless of this switch. |
 | `batch_pair` | Defaults to false. Two ready decoders share a target-only graph and remain target-only. This can help unpredictable text and slow predictable output. |
 | `presence_top` | Defaults to true. Apply presence alone in FP32 before the tile sort for greedy or top-k up to 32. Frequency or repetition penalties, tool callbacks and constrained steps can require full scores. |
 | `draft_vocab` | Defaults to `"adaptive"`. Reduced modes capture two extra graphs per active KV layout. NVLink peers with enough spare VRAM can share projection work using a 256.25 MiB copy on GPU 1. See [decode scheduling](#decode-scheduling). |
@@ -1081,7 +1082,7 @@ for the GPU comparison procedure.
 
 The prefill matrices and GPU engrams give up their space on a long
 KV switch. Sharded token embeddings live in the weight allocation and
-remain available in both tiers. All paths retain the complete vocabulary
+remain available in both tiers. All paths retain the complete target vocabulary
 and the configured sampling policy.
 
 ### Fixed GPU row budgets
@@ -1152,7 +1153,7 @@ some staging work on decode for fewer repeated checkpoint lookups.
 Its capacity is an upper bound, and its speed depends on input reuse
 and how much of the checkpoint the OS already holds.
 
-Try --hot-mib 0 as a control. The [experiments](RESEARCH.md) separate cold and warm effects. A high device hit rate alone does not guarantee higher throughput.
+Try `--hot-mib 0` as a control. The [mirrored and sharded comparison](RESEARCH.md#mirrored-or-sharded-gpu-rows) reports rates for repeated prompts. A high device hit rate alone does not guarantee higher throughput.
 
 ## Verification and rollback
 

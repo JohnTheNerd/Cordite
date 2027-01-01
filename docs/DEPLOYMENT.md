@@ -246,7 +246,7 @@ may have too little available RAM for compression at launch.
 
 ## Measured FP8 profile
 
-This is the execution configuration for the [December 29 FP8 sweep](BENCHMARKS.md#context-and-speculative-decode). It targets
+This is the execution configuration for the [FP8 kernel comparison](BENCHMARKS.md#context-and-speculative-decode). It targets
 two 24 GiB RTX 3090s with NVLink, 32 GiB of host RAM and the guarded
 limits above. Start with the [small-cache example](../example.toml)
 on other machines. The full profile can leave less than 0.5 GiB free
@@ -254,8 +254,8 @@ on one card. Display workloads and other allocations can exhaust that
 margin.
 
 The profile below explicitly selects full drafts and disables GPU
-presence and grouping at widths four to seven to reproduce the earlier
-settings. These choices differ from the current defaults.
+presence penalties and grouping at widths four to seven to match
+the benchmark. Automatic serving enables both and uses adaptive drafts.
 
 The following is a complete configuration. Save it as a separate
 `local-fp8.toml` in the project root. Replace the model directory
@@ -345,7 +345,7 @@ NVIDIA devices. Test these permissions before the migration. Keep the
 project and config writable only by trusted administrators.
 
 Use a private `local.toml` as described in [checkpoint setup](../README.md#checkpoints).
-The unit warms the configured CPU row payload on every start. For the earlier
+The unit warms the configured CPU row payload on every start. For the 24 GiB
 [BF16 concurrency tests](BENCHMARKS.md#eight-streams-compared-with-sglang) use `cache_mib = 24576`
 above the server table and these fields **inside** the existing table.
 
@@ -359,10 +359,9 @@ shard_hot = false
 ~~~
 
 The public example uses direct answers and accepts any model name.
-When upgrading, set `accept_any_model_name = false` under `[server]`
+Set `accept_any_model_name = false` under `[server]`
 to keep strict matching against `name` and `aliases`. Review `effort`
-before migrating clients. Remove
-the old `default_max_tokens` key. An omitted limit lets the model use
+before migrating clients. Omit `default_max_tokens`. An omitted limit lets the model use
 the remaining context. A client can still set an explicit ceiling.
 With long KV enabled, aggregate demand can switch even short requests
 to E5M2 until idle. Review [queue and precision behavior](SERVING.md#scheduling-kv-and-prompt-reuse).
@@ -381,7 +380,7 @@ arguments or a repository. The examples below assume private loopback
 access without authentication. For an authenticated instance use your
 private curl configuration.
 
-### Migrating an earlier native checkout
+### Replacing a running service
 
 The standalone build uses `build/sm86/cordite`, `cordite.service`,
 `cordite.timer`, `CORDITE_API_KEY` and the `cordite_` metrics prefix.

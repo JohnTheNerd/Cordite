@@ -30,7 +30,7 @@ def serving(data):
         require(settings["server"][key] == profile[key], f"Review {key} in the FP8 example")
     server = settings["server"]
     require(server["draft_vocab"] == "full" and not server["presence_top"]
-            and not server["group_decode"] and not server["batch_pair"], "Review earlier FP8 defaults")
+            and not server["group_decode"] and not server["batch_pair"], "Review FP8 control settings")
     for key in profile["before_and_after_switches"]:
         require(settings["server"][key] is True, f"Enable {key} in the FP8 example")
     rows = run["context_http"]
@@ -41,7 +41,7 @@ def serving(data):
              "|---:|---:|---:|---:|---:|---:|"]
     paired = ["| Prompt tokens | Writing | Code | Client tool | Pooled | Pooled change |",
               "|---:|---:|---:|---:|---:|---:|"]
-    prefill = ["| Prompt tokens | Previous prefill | New prefill | Change |", "|---:|---:|---:|---:|"]
+    prefill = ["| Prompt tokens | Kernels off, prefill | Kernels on, prefill | Change |", "|---:|---:|---:|---:|"]
     for length in lengths:
         group = {r["task"]: r for r in rows if r["prompt"] == length}
         require(set(group) == {"writing", "code", "tools"}, "Missing context task")
@@ -809,7 +809,7 @@ def draft_tables(data):
             rates = " | ".join(f"{pooled(rows, k):.1f}" for k in ("full", "small", "wide", "adaptive"))
             longer.append(f"| {label} | {mode} | {rates} |")
 
-    integrated = ["| Task | Mode | Original decode tok/s | GPU presence with full draft | GPU presence with adaptive draft |",
+    integrated = ["| Task | Mode | CPU presence, full draft (tok/s) | GPU presence with full draft | GPU presence with adaptive draft |",
                   "|---|---|---:|---:|---:|"]
     for mode in modes:
         for task, label in (("code", "Python LRU"), ("writing", "English story")):
@@ -896,7 +896,7 @@ def default_comparison(data):
         return result
 
     before, after = rates("live"), rates("adaptive")
-    table = ["| Workload | Earlier tok/s | Current tok/s | Change |", "|---|---:|---:|---:|"]
+    table = ["| Workload | Control tok/s | Adaptive profile tok/s | Change |", "|---|---:|---:|---:|"]
     for label, rate in before.items():
         table.append(f"| {label} | {rate:.1f} | {after[label]:.1f} | {after[label]/rate-1:+.1%} |")
     return "\n".join(table)

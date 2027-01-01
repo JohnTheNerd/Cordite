@@ -1,17 +1,17 @@
 # Cordite benchmarks
 
-The main test rig had two 24 GiB RTX 3090s with NVLink and 32 GiB of
-host RAM. CPU-only checks, single-GPU microbenchmarks and external
-baselines are labeled separately. Results span December 27–31, 2026. Cache size, engram precision, workload
-and timing boundaries matter when comparing them.
+The [warm BF16 profile](DEPLOYMENT.md#warm-bf16-profile) processes
+uncached 8K prompts at **11,677 tokens/s** median. At 1K input it
+delivers **288.5 tokens/s** pooled single-stream decode. Eight clients
+share **637.6 tokens/s** during simultaneous decode. The test rig uses
+two 24 GiB RTX 3090s with NVLink and 32 GiB of RAM.
 
-The headline results use **adaptive draft vocabulary, GPU presence
-penalties and grouped expert reads at widths four through seven**.
-Both history copying and two-client batching stayed off. For the
-earlier December 31 runs, set `draft_vocab = "full"`,
-`presence_top = false` and `group_decode = false` in `[server]`.
-The [draft trials](RESEARCH.md#request-local-draft-vocabulary) vary
-coverage independently of the presence optimization.
+The [BF16 profile comparison](#bf16-decode-profiles) shows the trade-off.
+Adaptive drafts, GPU presence penalties and grouping at widths four
+through seven improved pooled decode at every tested input length.
+Eight-stream throughput fell 5.0%. The profiles ran in separate
+sessions. For a controlled comparison of draft coverage alone, use
+the [48 matched pairs](RESEARCH.md#request-local-draft-vocabulary).
 
 To reproduce the Cordite QAT-HAWQ runs with BF16 engrams, use the
 [combined checkpoint on Hugging Face](https://huggingface.co/johnthenerd/Qwen4-35B-A3B-QAT-HAWQ-BF16-Engrams).
@@ -22,19 +22,21 @@ bundled FP8 table. See [checkpoint setup](../README.md#checkpoints).
 | Question | Evidence |
 |---|---|
 | How fast is the warm BF16 service? | [Live prefill, decode and answer timing](#live-bf16-throughput) · [Kernel timings](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing) |
-| How did the defaults affect speed? | [Before and after](#what-changed-with-the-new-defaults) · [Actual draft coverage](#which-draft-heads-ran) · [Sustained writing and code](#sustained-single-stream-decode) |
-| Which optimizations ran and why? | [Execution paths and switches](PERFORMANCE.md) · [Trade-offs](PERFORMANCE.md#trade-offs-and-discarded-experiments) |
+| How do decode settings affect speed? | [BF16 profiles](#bf16-decode-profiles) · [Actual draft coverage](#which-draft-heads-ran) · [Sustained writing and code](#sustained-single-stream-decode) |
+| Which optimizations ran and why? | [Execution paths and switches](PERFORMANCE.md) · [Trade-offs](PERFORMANCE.md#trade-offs-and-alternatives) |
 | Did the optimization change answers? | [Live regression checks](#live-accuracy-checks) · [Fixed score vectors](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing) |
-| What happens with multiple callers? | [Live throughput by client count](#eight-clients-on-the-live-bf16-service) · [Earlier comparison](#eight-streams-compared-with-sglang) · [Queue stalls](#interactive-stalls) · [Shared KV](#shared-context-under-load) |
+| What happens with multiple callers? | [Live throughput by client count](#eight-clients-on-the-live-bf16-service) · [SGLang comparison](#eight-streams-compared-with-sglang) · [Queue stalls](#interactive-stalls) · [Shared KV](#shared-context-under-load) |
 | How does host RAM affect latency? | [Whole-workload RAM limits and fresh text](#host-ram-and-engram-speed) · [BF16 read paths](#bf16-prefill-read-experiments) |
 | Does a second NVMe help? | [BF16 table on a second drive](#bf16-table-on-a-second-drive) |
 | Does preloading the next graph help? | [Rolling prompt staging](#rolling-prompt-staging) |
 | How much fits? | [Full-window retrieval](#full-window-retrieval) · [Weight sizes and timing](#three-engines-on-two-rtx-3090s) |
 | How does it compare with other engines? | [Quality and agent results](#quality-and-agent-results) · [Matched tasks](#extended-matched-bfcl-results) |
 | What changes with FP8? | [Quality](#what-changes-with-the-engram-table) · [Row reconstruction](#bundled-fp8-engram-reconstruction) · [Host cache](#full-fp8-cache-check) · [GPU lookup](#gpu-lookup-with-the-full-fp8-table) |
-| How do I verify a result? | [Aggregate JSON](3090-nvlink.json) · [Reproduction guide](RELEASE_CHECKS.md) · [Experiment log](RESEARCH.md) |
+| How do I verify a result? | [Aggregate JSON](3090-nvlink.json) · [Reproduction guide](RELEASE_CHECKS.md) · [Optimization evidence](RESEARCH.md) |
 
-**Timing conventions.** HTTP prefill divides uncached input tokens by
+**Timing conventions.** Time to first token (TTFT) can include
+reasoning. [Time to visible text](#first-visible-answer) can be longer.
+HTTP prefill divides uncached input tokens by
 time from admission to first token. Decode measures tokens after the
 first through the end of generation. End-to-end and simultaneous
 multi-client measurements use the timing windows stated in each
@@ -42,12 +44,10 @@ section. GPU activity on the two devices overlaps.
 
 ## Live BF16 throughput
 
-On December 31, 2026 we ran the [live speed client](RELEASE_CHECKS.md#live-speed-checks)
+We ran the [live speed client](RELEASE_CHECKS.md#live-speed-checks)
 against one already-warm, source-built Cordite service. The [README](../README.md#how-fast)
 reports the peaks, length medians, pooled rates and longer answers.
 The [full numeric record](3090-nvlink.json) is under `adaptive_bf16_2026_12_31`.
-The top-level `date` in that archive refers to the original December 27
-data. Later runs use dated keys.
 
 - **Hardware and settings.** Two 24 GiB RTX 3090s with NVLink, 32 GiB
   host RAM and a 29 GiB worker limit with no swap. The [warm BF16
@@ -109,8 +109,8 @@ for scheduling costs.
 
 ### Longer reply checks
 
-After the sweep we reran writing and code at 1,024 input tokens with a
-4,096-token cap. We ran three repetitions of each with xhigh and three
+The longer-reply test uses writing and code at 1,024 input tokens
+with a 4,096-token cap. We ran three repetitions of each with xhigh and three
 with thinking explicitly off. Each mode used its own sampling defaults.
 The [answer table](../README.md#how-long-does-an-answer-take) counts
 normal stops with visible text. Direct mode returned all six answers.
@@ -119,30 +119,35 @@ tokens and 1,899 total tokens. The code replies exhausted all 4,096
 tokens during reasoning. These repeated responses cover two prompts.
 They cannot establish an answer completion rate across tasks.
 
-All four long-answer cases changed message digest from the earlier
-build. The direct coding reply shrank from 3,613 to 3,412 tokens
+All four long-answer cases produced different message digests across
+the [two BF16 profiles](#bf16-decode-profiles). The direct coding reply shrank from 3,613 to 3,412 tokens
 and median HTTP time fell from 15.578 to 9.854 seconds. With xhigh
 the writing rate fell, yet the reply finished in 8.429 seconds.
-The earlier run hit the cap during reasoning after 15.920 seconds.
+The control hit the cap during reasoning after 15.920 seconds.
 The changed mix of reasoning and answer text affects decode speed.
 
 These results describe the configured source build. The [automatic
 launch test](#automatic-launch-on-the-combined-checkpoint) separately
 verified the combined checkpoint. Neither run benchmarks a GitHub
-release artifact. The earlier FP8 results differ in model inputs,
+release artifact. The FP8 results differ in model inputs,
 execution settings, generated sequences and measurement session.
 Their differences cannot isolate the effect of compression.
 
-### What changed with the new defaults?
+### BF16 decode profiles
 
-These are pooled rates from the same benchmark clients on two builds
-with the same checkpoint, GPUs, warmed BF16 table and request budgets.
-The archive retains the original `live_bf16_2026_12_31` and
-`live_concurrency_2026_12_31` records. All rows use decode after the
-first token or simultaneous decode except the last, which includes
-prefill. Percentages use unrounded rates.
+Both profiles use the same GPUs, checkpoint, warm lossless table and
+request budgets. To reproduce the **control settings**, set
+`draft_vocab = "full"`, `presence_top = false` and `group_decode = false`
+in `[server]`. The **adaptive profile** uses `draft_vocab = "adaptive"`
+with both switches on. Both leave history copying and pair batching off.
+These are separate builds. The control records are
+`live_bf16_2026_12_31` and `live_concurrency_2026_12_31` in the
+[aggregate data](3090-nvlink.json).
 
-| Workload | Earlier tok/s | Current tok/s | Change |
+Rates pool tokens after the first or use the simultaneous decode
+window. The final row includes prefill. Changes use unrounded rates.
+
+| Workload | Control tok/s | Adaptive profile tok/s | Change |
 |---|---:|---:|---:|
 | Direct writing, 4,096 cap | 157.4 | 197.9 | +25.7% |
 | Direct code, 4,096 cap | 233.2 | 349.4 | +49.8% |
@@ -158,7 +163,7 @@ prefill. Percentages use unrounded rates.
 
 The context mix gives each task three requests. A longer response
 contributes more tokens. At seed 42, 9 of 15 distinct context cases
-matched the earlier message digest. Rejection sampling can change
+matched the control message digest. Rejection sampling can change
 the token sequence, acceptance and length. The eight-client workload
 uses no fixed seed. These are separate runs of the whole system.
 For a controlled change to coverage alone see the [draft sweep](RESEARCH.md#request-local-draft-vocabulary).
@@ -187,16 +192,63 @@ a single request used all three heads, with 94, 118 and 349 projections
 respectively. Counts track proposals, including ones that the target
 later rejected.
 
+## Sustained single-stream decode
+
+The [warm BF16 server](#live-bf16-throughput) ran the
+[sustained workload](RELEASE_CHECKS.md#sustained-decode-with-adaptive-drafts)
+with adaptive drafts. Each of three passes used eight writing
+and eight programming prompts, one at a time. This produced 98,304
+forced tokens across 48 streams, plus a 96-token warmup. Each stream started
+with a fresh salt. We used raw completions at temperature 1, top-p
+0.95 and top-k 20, without a fixed seed. Each rate pools sustained
+decode after the first 128 tokens and any overlapping stream update.
+The gap columns use all updates that increased the token count.
+The server counted 49 completions, 98,351 tokens after the first
+token of each request and no cache hits. See
+`adaptive_sustained_2026_12_31` in the [archive](3090-nvlink.json).
+
+| Pass | Writing tokens/s | Code tokens/s | Median TTFT writing / code | p95 gap writing / code |
+|---|---:|---:|---:|---:|
+| 1 | 229.16 | 348.59 | 45 / 49 ms | 10.25 / 11.35 ms |
+| 2 | 233.36 | 342.62 | 45 / 49 ms | 10.30 / 11.39 ms |
+| 3 | 240.75 | 355.62 | 45 / 49 ms | 10.42 / 11.34 ms |
+| Median rate | **233.36** | **348.59** | | |
+
+All three passes cleared the targets of 200 tokens/s for writing
+and 300 for code.
+The benchmark forces generation even after a stop token. Use
+[chat completion timing](../README.md#how-long-does-an-answer-take)
+to see how long an answer takes with ordinary stopping.
+
+## First visible answer
+
+With a 24 GiB host cache the warmed server took 152.06 seconds to
+start. This test used four short factual or arithmetic questions
+per effort, greedy sampling, streamed Chat and a 2,048-token budget.
+These are medians. First token uses the server clock. First answer
+measures client time until the first non-whitespace content.
+
+| Reasoning | First token | First answer | Generated tokens |
+|---|---:|---:|---:|
+| Off | 75.5 ms | 76.4 ms | 2.5 |
+| Low | 66.3 ms | 117.6 ms | 12.5 |
+| High | 67.9 ms | 155.9 ms | 25.5 |
+| Extra high | 73.9 ms | 161.7 ms | 27 |
+
+All 16 answered correctly with zero truncations or visible think tags.
+All 12 reasoning-enabled requests emitted a separate reasoning delta.
+Long agent histories and reasoning-heavy prompts can behave differently.
+
 ## Eight clients on the live BF16 service
 
 **27,648 output tokens in 46.38 seconds** of HTTP request time.
-On December 31 we sent nine bursts of eight streams to the same
+We sent nine bursts of eight streams to the same
 [warm BF16 service](#live-bf16-throughput). The fastest writing burst
 delivered **655.4 output tokens/s** during simultaneous decode.
 Across all nine bursts the service delivered **596.1 output tokens/s**
 including prefill. Inputs are excluded from the token count.
 
-We used the native `/generate` endpoint and the [historical eight-stream
+We used the native `/generate` endpoint and the [matched eight-stream
 workload](#eight-streams-compared-with-sglang). Each burst used eight
 short prompts with 384 forced output tokens each, no prefix reuse and
 no fixed seed. We primed the 16 prompts first. The mixed group used
@@ -220,10 +272,11 @@ Pooled rates divide total tokens by total time for the relevant window.
 Idle checks and warmups are excluded. The all-workload median uses
 nine bursts. The fastest result is a burst average.
 
-The earlier nine bursts pooled 671.3 tok/s in simultaneous decode
-and 625.9 end to end. This rerun was 5.0% and 4.8% slower respectively.
+The full-draft control pooled 671.3 tok/s during simultaneous decode
+and 625.9 end to end. The adaptive profile was **5.0% and 4.8% slower**
+respectively.
 Only three speculative rounds ran during timed bursts. The width-eight
-graph already grouped expert reads, and the new grouping switch applies
+graph groups expert reads in both builds. The `group_decode` switch applies
 at widths four to seven. These measurements do not identify the cause
 of the regression. They give no evidence of a speedup at eight clients.
 
@@ -256,7 +309,7 @@ pool three bursts per width, in aggregate output tokens/s.
 Two clients delivered less total throughput than one here. Changing
 client count also changes scheduling, token paths and acceptance. This
 sweep does not isolate MTP cost or establish a compute bottleneck.
-An [earlier comparison with experimental eight-way MTP](DECODE_PROFILE.md#serving-results-and-profile)
+A [comparison with experimental eight-way MTP](DECODE_PROFILE.md#serving-results-and-profile)
 found 584 end-to-end writing tokens/s with target-only decode and 424
 at MTP depth two. On code the same comparison was 581 and 556.
 Those runs used a different scheduler and host cache.
@@ -291,7 +344,7 @@ do not enter the headline tables.
 learned proposals over 64 rounds. A separate full-draft trial (seed
 107, 384 forced tokens) accepted 241 copied tokens in 64 rounds and
 rose from 378.1 to 451.1. New code, prose and inventory generation
-produced no copy attempts in that trial. An earlier thinking repetition
+produced no copy attempts in that trial. A repetitive reasoning
 test slowed down. Building the index and searching recent history add
 work, and the target still has to check a poor guess. Enable
 [`history_copy` on the request](SERVING.md#decode-scheduling) when
@@ -321,190 +374,547 @@ all 16 concurrent replies matched serial runs. This checks one source
 of variation. It cannot establish equal task accuracy, especially if
 aggregate context pressure also changes the KV tier.
 
-## Quality and agent results
+## Independent decode graphs
 
-Both Cordite rows use QAT-HAWQ experts. The BF16 engram row reports
-the earlier comparison. The FP8 row adds the December 30 runs. The
-[measured FP8 profile](DEPLOYMENT.md#measured-fp8-profile) applies to
-the new BFCL run. Choice and distribution tests use offline scorers.
+Six or seven ready decoders use one graph replay. The control
+splits them into four plus two or three. The optimized build also
+shares each BF16 projection weight load across four tokens at width
+eight and coalesces CPU engram misses across requests. The control
+ran first on the same two RTX 3090s.
 
-| Configuration | MMLU-Pro | BBH deduction | BFCL matched | BFCL full | PPL | KL from BF16 |
-|---|---:|---:|---:|---:|---:|---:|
-| Transformers BF16 | 58.29% | 63.6% | — | — | 3.4182 | 0 |
-| Cordite QAT, BF16 engrams | 59.18% | 60.0% | 94/200 | 338/800 | 3.3736 | 0.05270 |
-| Cordite QAT, FP8 engrams | 59.24% | 57.6% | 79/200 | 322/800 | 3.3778 | 0.05401 |
-| llama.cpp Unsloth | 57.50% | 66.0% | 89/200 | — | 3.4204 | 0.03624 |
-| Strata Balanced v3 | 57.90% | 59.2% | 79/200 | — | 3.3651 | 0.03706 |
+Rates are **aggregate tokens/s**.
+The common rate pools simultaneous decode time. Wall rate is the
+median of three bursts from first send through the final response,
+including prompt processing. Both runs used 512 MiB of host rows,
+no startup fill, no GPU row cache, vision and the full long KV
+allocation. This smaller cache is a test setting.
 
-- **MMLU-Pro** covers [12,032 test questions](#complete-mmlu-pro-test-split).
-  **BBH** covers [250 seven-object deduction questions](#seven-object-logical-deduction).
-  Both use two demonstrations, thinking off and ranking over valid answer letters.
-- **BFCL** measures execution across multiple turns with xhigh thinking.
-  The [matched subset](#extended-matched-bfcl-results) contains 50 cases
-  from each of four categories. Only Cordite completed the
-  [full 800-episode Multi-Turn split](#multi-turn-tool-execution).
-  The subset overlaps the full run. A dash means unmeasured.
-- **PPL** and **KL** use [102,400 fixed next-token predictions](#extended-distribution-results)
-  over 635 histories. Lower is better. KL is forward divergence from
-  Transformers BF16 in nats per prediction. Each model saw the same
-  histories. A lower perplexity on those continuations can coexist
-  with more disagreement with the reference.
+| Clients | Common control | Common optimized | Change | Wall control | Wall optimized |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 231.1 | 241.5 | +4.5% | 221.2 | 232.4 |
+| 6 | 359.7 | 525.0 | +46.0% | 335.6 | 481.3 |
+| 7 | 409.1 | 552.0 | +34.9% | 383.8 | 503.9 |
+| 8 | 557.0 | 596.3 | +7.1% | 510.0 | 543.7 |
 
-Cordite with FP8 engrams had the highest MMLU-Pro score. The earlier
-BF16 engram run passed the most matched BFCL cases. llama.cpp led on
-deduction and had the lowest KL among the three serving engines. Strata had the lowest pooled perplexity.
-The [weight comparison](#three-engines-on-two-rtx-3090s) accounts for
-the much larger BF16 engram table. The engines used different
-checkpoints, interfaces and drafting methods.
+The [decode_widths workload](RELEASE_CHECKS.md#independent-decode-widths)
+uses 256 tokens per client with fixed seeds and alternating writing
+and code prompts. All 21 concurrent 96-token controls in each build
+matched isolated generation. Both builds produced the same isolated
+control IDs. Separate launches can differ in file cache residency and
+temperature. With just three trials and unchanged solo scheduling,
+treat the single-stream delta as a regression check. In the
+eight-client test, the p95 gap between stream
+updates fell from 16.06 to 14.06 ms. The worst gap rose from 82.35
+to 87.73 ms. Minimum sampled free VRAM fell by 24 MiB per card to
+533 and 1,426 MiB with the optimized graphs. Other workloads may need more memory.
 
-Run `python3 scripts/benchmark_summary.py --check` from the source root
-with Python 3.11 or newer. It recalculates the [README rates](../README.md#how-fast),
-this comparison, domain results, RAM profiles, paired speeds and diagnostics
-from the saved aggregates. It also checks both serving examples against the
-recorded execution settings. This command requires no model or GPU.
+A separate launch of the optimized build matched all 21 controls but
+returned 167, 422, 493 and 513 common tokens/s at 1, 6, 7 and 8 clients.
+Wall rates were 174, 390, 495 and 480 tokens/s. This run took 98 s to
+start compared with 16 and 10 s for the paired comparison. A CPU
+build overlapped startup in the separate run. File cache contents and
+background activity were uncontrolled. The variation across launches
+exceeded the paired eight-way gain. These measurements do not
+establish a reliable 7% improvement on every launch.
 
-### What changes with the engram table
+See [grouped expert costs](DECODE_PROFILE.md#grouped-expert-results)
+and `decode_tuning` in the [aggregate data](3090-nvlink.json).
 
-On December 30 we ran the same choice and next-token scorers twice.
-Only the engram source changed. Both runs used the same QAT experts,
-input IDs, scorer binaries and 512 MiB host cache. These tests have
-no sampled reasoning, speculative tokens or prefix hits. The table
-reports FP8 minus BF16. A flip can also change one wrong answer to
-another. Intervals are paired 95% bootstrap intervals.
+## Concurrency on two RTX 3090s with NVLink
 
-| Task | BF16 correct | FP8 correct | Changed letters | Gained | Lost | Difference in percentage points |
-|---|---:|---:|---:|---:|---:|---:|
-| MMLU-Pro, 12,032 | 7,121 | 7,128 | 1,525 | 367 | 360 | +0.058 [-0.399, +0.499] |
-| BBH, 250 | 150 | 144 | 26 | 6 | 12 | -2.400 [-5.600, +0.800] |
+This 24 GiB partial-cache test covers up to ten clients competing
+for eight slots. For the compressed BF16 configuration see the
+[one-to-eight client sweep](#when-does-mtp-switch-off).
 
-The two aggregate accuracy differences were small relative to their
-intervals. On MMLU-Pro, 12.7% of answer letters changed despite the
-seven-question difference in the total.
+The test server used eight slots, vision, MTP, Tensor Core
+prefill and the full long KV allocation. The host cache held 24 GiB
+of original BF16 row payload. We filled it at startup and left the
+GPU row cache off for host lookahead. Startup including model load
+took 107.61 seconds. The harness used authenticated loopback HTTP
+and recorded timing and counters only.
 
-Both candidates saw the same forced continuations. The reference
-used the original BF16 model in Transformers. The five domains each
-contribute 20,480 predictions. The pooled PPL exponentiates the
-mean token loss across domains.
+Each width ran four times, alternating the sweep direction. The 100
+streams generated 25,600 tokens. They mixed code and writing with fresh
+KV, 256 generated tokens each, normal speculative rejection, fixed seeds
+and forced lengths. All clients in a burst start together. The aggregate
+column measures wall time through the last completion. The per-client
+column uses the median of individual rates. Both include prefill.
+TTFT is observed time to first token. The final column is the p95
+interval between stream updates with new tokens.
 
-| Domain | BF16 engram PPL | FP8 engram PPL | BF16 engram KL | FP8 engram KL |
+| Clients | Aggregate tokens/s | Per client tokens/s | Median TTFT | p95 TTFT | p95 gap |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 235.4 | 235.4 | 66 ms | 75 ms | 13.35 ms |
+| 2 | 222.6 | 122.5 | 116 ms | 181 ms | 20.05 ms |
+| 4 | 373.0 | 94.6 | 262 ms | 353 ms | 10.45 ms |
+| 8 | 495.8 | 62.5 | 479 ms | 560 ms | 16.15 ms |
+| 10 | 344.1 | 57.6 | 540 ms | 4,419 ms | 16.16 ms |
+
+Two concurrent jobs can take turns verifying drafts. At wider batch
+sizes the scheduler can share a target-only decode pass. Eight yielded
+the highest aggregate throughput on this mix. Ten arrivals left two
+clients waiting for a slot. The slowest ten-way caller averaged 33.1
+tokens/s. Prompt mix, acceptance and output lengths matter. The sweep
+does not isolate a causal effect of MTP depth. With only four single
+requests and eight two-way requests the corresponding p95s are maxima.
+
+## Interactive stalls
+
+During three 384-token writing streams we submitted a fresh 16,384-token
+prompt after the first 16 generated tokens. The 16K request used warm
+engram rows and no reusable prefix. The control prefill took 4.626 s on
+first use and reached 10,610 tokens/s on warm replay.
+
+| Trial | Largest gap alone | Largest gap with prefill | Writing time alone | Writing time with prefill |
+|---:|---:|---:|---:|---:|
+| 1 | 18.9 ms | 794.6 ms | 2.145 s | 3.656 s |
+| 2 | 18.3 ms | 794.9 ms | 2.084 s | 3.804 s |
+| 3 | 16.8 ms | 794.3 ms | 2.057 s | 3.708 s |
+
+The scheduler can advance decoders between prefill chunks. An 8,192-row
+graph can delay an active stream by about 0.8 seconds on this machine.
+A cold fetch or several prefilling slots could delay it further.
+For interactive use avoid scheduling bulk ingestion during latency-sensitive
+conversations. A slot limit alone does not guarantee a bound on pauses.
+
+## Correctness under load
+
+A stress test on the warm eight-stream server covered 18 bursts. All **11,904 checked tokens** matched the isolated controls
+with speculative rejection off. The 132 jobs included four visual
+requests and four cancellations. The server reused 6,088 prefix tokens.
+The scheduler reported zero errors and zero active jobs. Over the
+entire launch, five-second samples showed at least 505 and 1,398 MiB
+free on the two cards, peak temperatures of 62 and 75 °C and up to
+25,790 MiB of anonymous memory for the guarded scope. The 28 GiB
+soft threshold triggered reclaim. The 29 GiB hard limit, OOM and
+OOM-kill counters stayed at zero. This short run cannot exclude
+transient spikes or establish long-term stability.
+
+### Stress and client checks
+
+The 77.09-second stress test completed 32 bursts containing 232 jobs.
+The scheduler reached a real batch width of eight, processed seven visual
+requests and cancelled six in-flight streams. All **21,024 checked text
+tokens** matched isolated outputs, including seeded cases with penalties
+and wider top-k. This comparison disables speculative rejection to keep
+the random draws aligned. The server restored 8,416 prefix tokens, with
+zero cross-salt hits in the isolation tests. The scheduler reported zero
+errors and zero remaining active jobs. This is a short stress test.
+It does not establish multi-day reliability.
+
+OpenAI SDK 2.8.0 and Anthropic SDK 2.23.0 passed streamed and non-streamed
+text checks, synthetic function arguments and tool-result replay.
+JPEG, PNG and WebP left/right color checks passed. No real search or
+tool execution occurred. Specific UI integrations were not exercised.
+
+The server's sampled RSS went from 26,055 to 26,085 MiB across stress
+bursts. The guarded scope including the test client peaked at 25,935
+MiB of sampled anonymous memory. Sampled GPU free memory fell to 507
+and 1,400 MiB. Peak observed GPU temperatures were 64 and 75 °C.
+The 28 GiB soft threshold triggered reclaim. The 29 GiB hard limit and
+OOM counters stayed at zero. Five-second sampling can miss spikes.
+
+~~~sh
+# Reserved idle window only.
+scripts/guarded.sh python3 -u tests/release.py scaling interference stress clients \
+    --seconds 75 --cache-mib 24576 --warm --hot-mib 0
+~~~
+
+## Shared context under load
+
+On dual RTX 3090s with NVLink, the test HTTP
+server used eight slots, Tensor Core prefill, vision loaded, long KV
+enabled, 26.5 GiB of warmed original BF16 engrams and no GPU row cache.
+Startup took 115.40 seconds. Each client sent a distinct repeated token
+ID, disabled prompt reuse and requested 32 greedy tokens with EOS
+ignored. Times run from concurrent submission through the last response
+and exclude startup. Repeated IDs hit the engram cache readily. This is
+a capacity test. Natural documents have different cache hit rates.
+
+| Input per request | Aggregate input | Wall time | Pauses | GPU moves | Replayed tokens |
+|---:|---:|---:|---:|---:|---:|
+| 100,000 | 800,000 | 93.85 s | 0 | 0 | 8,192 |
+| 131,068 | 1,048,544 | 142.31 s | 1 | 6 | 139,264 |
+
+All eight were active together in E5M2. Each returned 32 output IDs.
+The first 8,192 tokens of repeated work came from the initial tier
+switch. In the second case four outputs per stream filled all 1,048,576
+positions. Seven streams finished, then the paused one reconstructed
+131,072 positions and produced its remaining 28 outputs. Both trials
+returned to BF16 at idle. In separate admission checks, eight 150K
+prompts produced six running and two waiting. Those jobs were cancelled
+before completion.
+
+The guarded test scope peaked at 28,406 MiB of sampled anonymous,
+kernel and shared memory combined. File pages also count toward
+the limits. The 28 GiB soft threshold triggered reclaim. There were
+zero hard-limit events, OOMs or OOM kills with a 29 GiB hard cap
+and swap disabled. Minimum sampled free VRAM was 471 and 1,364 MiB.
+Peak sampled temperatures were 63 and 79 °C. These observations
+do not guarantee headroom for every mix of uploads and long outputs.
+
+[Reproduce the workloads](RELEASE_CHECKS.md#scheduler-pressure-tests)
+or review [how the scheduler works](ARCHITECTURE.md#queueing-and-reuse).
+
+## Automatic prefix reuse
+
+The terminal replay measurements use Tensor Core prefill, eight slots,
+vision, MTP, long KV enabled, 512 MiB of CPU rows and no GPU row
+cache. Tests used authenticated loopback requests with synthetic token
+IDs. **Server TTFT** includes prefix matching, state restore, any draft
+repair, prefill of remaining tokens and first-token sampling. It excludes
+the client's request encoding and transport.
+
+The `prefix_timing` control restores an interior checkpoint at
+8,192 tokens with a 24 GiB host cache and a nonempty salt. Terminal
+replay uses the 512 MiB setup above. Each cell is a single observation
+and cache sizes differ. Both tests
+disabled speculative rejection and compared 32 generated tokens against
+two fresh controls. The initial prompt had 16,384 tokens.
+
+| Follow-up request | Interior only | Terminal replay | Tokens reused with replay | Fresh TTFT |
 |---|---:|---:|---:|---:|
-| WikiText | 7.3168 | 7.2987 | 0.07169 | 0.07237 |
-| C4 | 12.1736 | 12.1944 | 0.04737 | 0.04817 |
-| Python | 1.8950 | 1.9032 | 0.10370 | 0.10763 |
-| Tool calls | 1.0591 | 1.0607 | 0.00509 | 0.00543 |
-| GSM8K | 2.4447 | 2.4472 | 0.03568 | 0.03645 |
-| Pooled | 3.3736 | 3.3778 | 0.05270 | 0.05401 |
+| Exact repeat | 773.36 ms | 1.95 ms | 16,384 | 1,523.98 ms |
+| Append one token | 790.40 ms | 15.15 ms | 16,384 | 1,543.62 ms |
+| Replace token at offset 12,000 | 794.40 ms | 795.81 ms | 8,192 | 1,539.91 ms |
 
-FP8 changed pooled forward KL by **+0.00131 [+0.00070, +0.00192]** nats per prediction
-and PPL by **+0.00412 [-0.00109, +0.00932]**. The top token differed from the original
-model at 6,586 positions with BF16 engrams and
-6,641 with FP8. The BF16 table better preserved the reference
-distribution on this sample. Neither setting reproduced the full model.
-The BF16 engram control matched all eight saved per-position statistics
-from the earlier comparison across all 102,400 positions. That checks
-the recorded metrics, without establishing bitwise equality of logits.
+### Exact repeats around the 16K boundary
 
-### Sampled agent runs by engram format
+With automatic prefix reuse enabled, a separate series used ordinary speculative rejection, 32 sampled tokens
+and no client salt. Five timed repeats per length gave these medians.
 
-The two full xhigh BFCL runs used the same grading protocol, four
-workers and 8,192 tokens per reply. The earlier BF16 run and the new
-FP8 run also differed in build, cache settings and sampling draws.
-A paired comparison by case cannot attribute the difference to engram
-precision alone.
+| Prompt length | Tokens reused | Server TTFT |
+|---:|---:|---:|
+| 16,383 | 16,382 | 7.58 ms |
+| 16,384 | 16,384 | 1.87 ms |
+| 16,385 | 16,384 | 7.62 ms |
+| 16,400 | 16,399 | 7.81 ms |
+| 16,512 | 16,512 | 1.85 ms |
 
-| Category | Earlier BF16 / 200 | FP8 / 200 | Earlier BF16 matched / 50 | FP8 matched / 50 |
+For a continuation 16 tokens beyond a 16,384-token base, grouping
+the small scalar remainder cut one timing from 65.96 to 39.96 ms.
+Exact repeats can run the output head on saved hidden states.
+On an append the draft index and KV for the final group need repair.
+A late edit still needs the preceding compatible checkpoint and a full
+replay of the affected suffix. Tier switches and eviction can erase
+saved prefixes.
+
+The regression cases checked 2,944 generated tokens on 12 prompt
+lengths and four series of extensions and edits. On all 12 fresh prompts, the seeded
+outputs matched across builds. A separate
+GPU test compared 64 full-vocabulary FP32 vectors bit-for-bit, covering
+target and draft outputs in both KV layouts. These checks do not
+guarantee identical scores for every input or deployment.
+
+### Cost on a fresh prefix
+
+Six alternating pairs measured **10,747.5 tokens/s
+bypassing reuse** and **10,725 saving a new prefix** at the median.
+The observed 0.21% difference was smaller than the spread of the
+samples. Seven exact automatic repeats in this one-token greedy test
+took 1.55 ms at the server and **5.95 ms client wall time** at the
+median including serialization of 16,384 input IDs and loopback HTTP.
+See [the procedure](RELEASE_CHECKS.md#terminal-checkpoint-verification)
+and [individual measurements](3090-nvlink.json) under `prefix_tests`.
+
+In separate launches on the same first 16K fixture, five fresh-prefix
+runs measured 11,304 tokens/s with interior checkpoints only and
+10,928 with terminal replay and saving enabled. This 3.3% difference includes
+run-to-run variation. Rates declined over the course of the replay
+trial. The alternating test isolates saving on the terminal replay build.
+It cannot rule out a change to baseline performance between builds.
+
+A 31.45-second stress check included 106 requests, three
+cancellations and three image requests. The scheduler reached batch
+width eight. All 9,600 checked tokens matched isolated controls with
+speculative rejection off. The scheduler reported zero errors. The
+full validation run recorded at least 465 and 1,358 MiB of sampled
+free GPU memory with no hard-limit or OOM events.
+
+## Million-token comparison
+
+Splitting query scoring and using exact histogram selection delivered **2.12–2.16× the input throughput**
+of the tiled-sort control at one million tokens. Decode remained slower
+than SGLang on the short, repetitive completion.
+
+All three configurations used the same million input IDs and 128
+greedy output tokens with EOS ignored. The runs used loopback HTTP and
+the same QAT weights, original BF16 engram rows, 512 MiB of unfilled
+host row capacity, no GPU row cache, eight configured slots, vision,
+MTP and the long E5M2 KV configuration on two 3090s with NVLink.
+The SGLang launcher used adaptive speculation and 1,280-token prefill
+chunks. All reported **zero cached prompt tokens** and retrieved
+the requested first word correctly at offset 499,989.
+
+| One request | SGLang fork | Native tiled sort | Native split + exact | Split + exact repeat |
 |---|---:|---:|---:|---:|
-| Base | 108 | 111 | 24 | 27 |
-| Missing function | 53 | 49 | 17 | 13 |
-| Missing parameter | 80 | 71 | 23 | 17 |
-| Long context | 97 | 91 | 30 | 22 |
-| **Total** | **338/800** | **322/800** | **94/200** | **79/200** |
+| Time to first token | 153.46 s | 320.47 s | 148.04 s | 151.39 s |
+| Input tokens/s to first token | 6,516 | 3,120 | 6,755 | 6,606 |
+| Decode tokens/s after first token | 257.9 | 113.4 | 159.2 | 158.1 |
+| Time through last token | 153.96 s | 321.59 s | 148.84 s | 152.19 s |
+| Startup excluded from timing | 91.1 s | 23.2 s | 11.4 s | 14.0 s |
+| Sampled scope peak anonymous RAM | 7,162 MiB | 783 MiB | 784 MiB | 787 MiB |
+| Minimum sampled GPU memory free | 524 / 523 MiB | 527 / 1,420 MiB | 527 / 1,420 MiB | 527 / 1,420 MiB |
+| Peak sampled GPU temperature | 63 / 76 °C | 63 / 78 °C | 63 / 76 °C | 64 / 79 °C |
 
-Both runs passed 248 of the same episodes. BF16 alone passed 90 and
-FP8 alone passed 74. The difference was **−2.00 percentage points**
-[−5.25, +1.125] over 800 cases. On the matched 200 it was −7.5 points
-[−14.0, −1.5]. These intervals capture resampling of cases within
-categories. Repeating generation could add more variation. llama.cpp
-and Strata results come from the earlier matched subset.
+Native reached the first token **169–172 seconds sooner** than the tiled control
+and 2.1–5.4 seconds sooner than the SGLang control. Input throughput
+increased 2.12–2.16×. The split-query server reported 147.87 and 151.24 seconds
+internally. The lead over SGLang is small relative to run variation.
+The [reproduction client](RELEASE_CHECKS.md#matched-million-token-comparison)
+starts its clock just before sending the already serialized body. It
+uses cumulative token counts and stops at the last token-bearing event.
+All streams sent one token in the first event. The remaining 127
+tokens took 0.49, 1.12, 0.80 and 0.80 s respectively. SGLang reported an
+average 4.74 emitted tokens per speculative round. The short, repetitive
+completion is a poor proxy for sustained creative writing or coding.
 
-The FP8 run made 11,296 requests with 130,769,185 input tokens and
-4,825,226 output tokens. It recorded 472 grader failures, six turn-count
-mismatches and zero request errors. Of 36 episodes containing at least
-one of 47 length stops, one passed. We retained 200, 580 and 20 unique
-episodes across three sessions, replaying two interrupted batches in
-full. We omit combined timing. See the [reproduction notes](RELEASE_CHECKS.md#paired-engram-checks).
+The fixture uses a single repeated filler token and one lookup among
+distractors. This favors engram reuse. The measurement isolates a
+length where the [short prompt results](#prefill-and-accuracy) no
+longer predict relative performance. We timed two separate launches of
+the split-query build and one each of the other builds. No hard
+memory-limit or OOM events occurred. The [full-window workload](#full-window-retrieval)
+exceeds SGLang’s budget by five reserved speculative slots, so the
+matched comparison uses one million inputs.
 
-## Live accuracy checks
+### Sparse attention selection
 
-On December 29 the tuned FP8 server stayed online for serial checks.
-Each request used xhigh, the normal sampling defaults and a fixed seed.
-The client waited for empty queues before sending each generation.
-No overlapping client admissions were detected during the measured
-requests. This run does not establish latency under concurrent traffic.
-The [replay procedure](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
-uses the published digests of the synthetic responses.
+At a million positions, each attention query can consider 250,000
+completed four-token blocks and retain 512. The [tiled-sort control](../src/tensor/sparse.cuh)
+used stable FP32 radix sorts of 4,096 entries, carrying 512 winners into
+each next tile. The last query needed 70 sorts. The local SGLang fork's
+fast top-512 JIT kernel first builds a histogram of the high byte of
+FP16-converted scores. It stores up to 4,096 candidates from the
+cutoff bucket for refinement with FP32 keys. This is a consequential
+difference when many scores are close together.
 
-| Check | Result | What was verified |
-|---|---:|---|
-| Pre-change response replay | 9/9 | Message digests, input and output lengths and all three MTP counters at 1K, 8K and 16K |
-| Vision | 6/6 | Left and right colors in both orders, PNG, JPEG and WebP |
-| Client function streams | 9/9 | 16 calls including parallel URLs, typed arguments and progress labels |
-| Mock tool follow-ups | 2/2 | Answers used the supplied result. No live search or URL fetching |
-| Prefix reuse | 921/922 tokens | The two responses matched |
-| Retrieval | 9/9 | One code at each of 10%, 50% and 90% of the filler at 8,202, 16,396 and 32,767 tokens |
+An isolated GPU test timed 256 rows of FP32 scores with stride 262,144
+at each length. The same shuffled row was replicated across the batch.
+For 250,000 candidates, let `u` be a permutation of integers from 0 to
+249,999 divided by 250,000. We timed five sets of eight launches after
+four warmups and report median CUDA event times per launch.
 
-We also ran two **small diagnostic samples**. The first ARC run
-scored 51 exact answers. Inspection of benchmark-only responses
-revealed that the model sometimes wrapped a single letter in Markdown
-bold. The repeat below reports both rules. The second score includes
-the first. Both reject extra explanations, ambiguous answers and
-incomplete replies.
-
-| Sample | Correct bare answer | Correct allowing bold | Wrong letter or number | Other output |
+| Scores | Tiled sort | Exact histogram | SGLang fast top-k | Mean true top-512 members retained by SGLang |
 |---|---:|---:|---:|---:|
-| ARC-Challenge, first 100 | 51 | 88 | 3 | 9 |
-| GSM8K, first 25 | 18 | 22 | 0 | 3 |
+| Exponential tail, −log(1 − u) | 3.80 ms | 1.38 ms | 0.82 ms | 512 |
+| Uniform, u | 3.79 ms | 1.72 ms | 0.91 ms | 127.5 |
+| Constant, all equal | 3.42 ms | 1.45 ms | 0.88 ms | Any 512 are valid |
 
-These are generated answers with caps of 1,536 and 2,048 tokens
-respectively. They cannot substitute for full-split scores or a
-logit comparison. See the [live procedure](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
-and `live_accuracy_2026_12_29` in the [aggregate file](3090-nvlink.json).
+The first two cases had distinct scores at the cutoff. The respective
+cutoff buckets contained 392 and 31,250 candidates. Native matched the
+reference IDs and ordering in both cases and selected the first 512
+on ties. SGLang does not promise a particular output order. The uniform
+case lost actual winners even after ignoring order. These are synthetic
+kernel inputs. We did not measure the frequency of oversized buckets
+on real prompts or establish that the full-window run dropped a winner.
 
-### December 31 follow-up with lossless BF16 engrams
+The [histogram selector](../src/select.cuh) handles both decode and Tensor Core
+prefill with pool capacities above 20,480. It counts the top 11 bits of
+nonnegative FP32 values and refines the cutoff by 10 bits per pass until
+at most 1,024 candidates remain or every bit has been examined. A large
+exact tie uses a prefix scan to retain the earliest IDs. The final sort
+includes the reverse block ID so that arrival order cannot break ties.
+The isolated kernel matched the reference for all 27 length/distribution
+pairs. The [device tests](../tests/device.cu) cover both workspace layouts
+on both GPUs, including 511 strict winners and a large tie for last place.
 
-These checks preceded the adaptive defaults. For the new build see
-[fixed-draw and target-score checks](RESEARCH.md#integrated-checks).
+### Splitting sparse prefill over NVLink
 
-We repeated the [live checks](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
-with the combined QAT checkpoint, CPU compression, 32 GiB of RAM and
-two RTX 3090s with NVLink. The xhigh requests used fixed seeds and
-client-defined functions without strict decoding. No external tools ran.
+Each warp shares a tile of 16 compressed keys across 32 queries,
+up from four. On one GPU, 256 queries at one million positions took
+2.48 ms versus 5.97 ms for scoring alone. At 500K the times were
+1.21 and 2.91 ms. The full FP32 score arrays matched in the sweep.
+These microbenchmarks exclude the selector and communication.
 
-| Check | Result | Observation |
-|---|---:|---|
-| Raw generation vs streamed Chat Completions | 7/7 | Reasoning text, reasoning token count and answer agreed on synthetic follow-ups with tools enabled |
-| Client function streams | 6/9 | Three requests produced invalid progress labels |
-| Mock tool follow-ups | 1/2 | The search case failed before the client could supply its mock result |
-| Vision and retrieval | 6/6 and 9/9 | Same formats and positions as above |
-| Prefix reuse | 921/922 tokens | Responses matched |
-| Replay against uncompressed BF16 engrams | 27/27 | Normalized message digests, token counts and MTP counters matched. In 24 cases the 192-token cap cut off reasoning before an answer |
+The [prefill graph](../src/tensor/plan.cuh) gives each GPU half the queries.
+Both retain their compressed keys and exchange the 512 ordered IDs per
+sparse query, 2 KiB, before computing attention on local heads. The
+score buffers remain bounded at 256 MiB per rank. The decode graph uses
+the same exact histogram but keeps its own scoring path. A paired
+65,600-token synthetic replay with nonzero KV offset matched all
+248,320 logits at 9 BF16 and 65 E5M2 chunk boundaries byte for byte.
+A second fixture with 32,832 input tokens and 32 forced decode steps
+matched at 38 prefill boundaries and all 64 decode steps across the
+two KV modes. All 176 compared vectors were finite. These checks
+compare native versions on specific inputs. They cannot establish
+parity with a different engine or checkpoint.
 
-On raw replay, all four failing requests began the `__labels__` value
-with `[` where the schema required an object. The search follow-up
-also lacked the closing `>` on the opening parameter tag. These errors
-were visible before Chat parsing. The earlier FP8 run passed these
-fixtures, but the build and engram precision both changed. This
-comparison cannot isolate the cause.
+### Sparse attention on shorter requests
 
-We separately checked one greedy next token at the first scored position
-of the first 80 examples per domain in the five-domain perplexity set.
-All 400 correct/incorrect decisions matched the earlier Cordite BF16
-engram run. Two incorrect predictions can select different tokens.
-Cordite matched the target 190 times and the saved full BF16 Transformers
-reference matched 188 times, with 34 different decisions. On 20 other
-histories selected for known disagreements with Transformers, the live
-server repeated the earlier Cordite token in every case. These checks
-cannot establish numerical parity or estimate a general disagreement rate.
+We ran the [same HTTP prefill test](../tests/prefill.py) on the two
+binaries in sequence with 512 MiB of initially empty host row cache,
+no hot GPU rows, vision, MTP and BF16 KV. All prompts had fresh prefix
+state except the explicit reuse checks. Rates are tokens per second.
+
+| 16,384 input tokens | Tiled sort | Split + exact |
+|---|---:|---:|
+| First pass across three varied inputs | 7,593 | 4,684 |
+| First pass on fresh processes in a second trial | 9,554 | 10,080 |
+| Median of three repeat passes | 10,525 | 10,920 |
+| Writing decode, 384 output tokens | 197.8 | 201.0 |
+| Python decode, 384 output tokens | 257.2 | 260.9 |
+
+Each prefill pass pools three different 16K inputs. The repeat median
+rose 3.8%. The first pass fell 38% in the original pair and rose 5.5%
+in a fresh-process retest. First passes include graph setup and row
+misses. Only the second pair recorded process storage counters. Linux
+charged about 35 and 6 MiB of reads, respectively. The validation
+scope recorded 0.19 and 0.04 seconds of I/O pressure. OS cache contents
+were uncontrolled. The original large drop remains unexplained.
+Both decode rows use the median of three seeded runs. The output digest
+matched across builds. Interleaving, prefix reuse and a short retrieval
+before and after a KV tier change passed. See the [eight-stream comparison](DECODE_PROFILE.md#sparse-attention-under-load)
+for concurrent requests.
+
+## Full-window retrieval
+
+The [three-engine study](#what-ran-in-the-same-process) measured
+162.24 seconds to the first token on a warm process. The test below
+measured 347.47 seconds in a separate process. Both retrieved the record.
+Builds and cache state differ. Neither measures the warm lossless BF16
+profile.
+
+The test sent **1,048,544 fresh input tokens** and reserved 32 for
+output. The combined reservation used the full 1,048,576-token pool.
+A record at zero-based offset 524,261 identified the color of one tree
+among two distractors. The model returned the right first word using
+E5M2 KV. A short direct-answer chat after the tier change also passed.
+This exercises actual prefill through the final chunk.
+
+| Input tokens | Time to first token | Input tokens/s | Restored prompt tokens |
+|---:|---:|---:|---:|
+| 1,048,544 | 347.47 s | 3,018 | 0 |
+
+This was a separate startup with a 512 MiB host cache, no warm fill,
+GPU rows off, vision, MTP and eight configured slots. Readiness took
+43.28 s and is excluded from TTFT. The test used a repeated single
+filler token and one depth. Host row locality is unusually good.
+The result cannot predict retrieval accuracy on diverse documents.
+A nearly full request occupies the shared pool. New requests wait when the remaining positions cannot fit their inputs. Increase client and proxy timeouts
+accordingly.
+
+Peak sampled temperatures were 64 and 79 °C. Minimum sampled free
+VRAM was 539 and 1,432 MiB. No hard memory limit or OOM events
+occurred. CPU builds and tests ran outside the benchmark scope during
+part of this check. The GPUs were exclusive to the server.
+
+~~~sh
+scripts/guarded.sh python3 -u tests/release.py retrieval \
+    --length 1048544 --needle-percent 50 --cache-mib 512 --hot-mib 0
+~~~
+
+## Lossless BF16 cache
+
+The [lossless encoder](RESEARCH.md#lossless-bf16-rows) reduced the
+original BF16 payload from 38.15 to 26.28 GiB. A separate scan verified
+all 160,003,584 rows bit for bit. The full table fits the 26.5 GiB
+cache budget. The partial cache holds 111,149,056 uncompressed rows.
+
+| BF16 cache | Ready | Fresh TTFT | Fresh prefill | Fresh decode | Repeat TTFT | Repeat prefill | Repeat decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Partial | 100.4 s | 1.626 s | 7,613 | 253.5 | 1.300 s | 9,537 | 258.4 |
+| Lossless | 160.0 s | 1.272 s | 9,744 | 260.4 | 1.163 s | 10,664 | 260.4 |
+
+These [matched trials](RELEASE_CHECKS.md#lossless-bf16-cache) used
+one executable and the same 32 GiB setup, with a 29 GiB hard limit
+and no swap. Only `engram_compress` changed. Both used the Kingston
+BF16 source, staging, full context, eight slots, vision, MTP, xhigh,
+seed 42 and a 192-token cap. The partial cache used continuous direct
+reads at depth 1,024 and early prefetch. The complete cache decoded
+rows in RAM. Each profile started once with cold checkpoint files and
+warmed its cache before accepting traffic.
+
+Ready includes startup and warmup. TTFT and prefill are medians for
+nine fresh documents of about 12K tokens each and then the same nine
+again. Both passes bypassed prefix reuse. Decode pools tokens after
+the first over their combined decode time. Rates are tokens/s.
+
+**Fresh prefill rose 28.0% and median TTFT fell 354 ms (21.7%).**
+All nine fresh documents and all nine repeats reached the first token
+sooner. On fresh text, 431,507 host misses and 423,034 planned block
+reads fell to zero. Whole-process storage reads averaged 27.58 MiB
+and 0.21 MiB per fresh request respectively. The latter counter can
+include files unrelated to the engram table.
+
+The cost was 59.6 seconds more startup time. The measured CPU unpack
+overhead was small enough to retain a net gain on these documents.
+The complete table also skips sorting misses, LRU updates and indexing
+repeated rows. The measurements cannot isolate how much each shortcut
+contributed. On the nine more repetitive inventory tasks, median TTFT
+increased 0.7%. At 8K and 16K their median prefill rates fell from
+11,381 and 11,251 to 11,299 and 11,155 tokens/s. The partial setup
+ran first and both profiles ran once. Timing can vary across sessions.
+
+All 27 paired timed requests matched on response digest, generated
+length and MTP counters. All six salted prefix checks reproduced their
+uncached responses with 0, 8,192 and 0 tokens reused per sequence.
+Neither profile hit the memory limit or reported inference errors.
+
+See `bf16_lossless_2026_12_30` in the [aggregate data](3090-nvlink.json).
+
+### CPU compression inference parity
+
+The [two-process comparison](RELEASE_CHECKS.md#cpu-compression-inference-parity)
+found **zero bit differences in 138,810,880 logits**. Each run used
+the same QAT weights, original BF16 engrams, 27,136 MiB row budget,
+[execution settings](DEPLOYMENT.md#warm-bf16-profile) and CUDA build.
+The first process explicitly disabled compression. The second used
+the warm BF16 default. Neither reached the 29 GiB hard memory limit.
+
+| BF16 cache | Resident rows | Host misses | Continuation perplexity |
+|---|---:|---:|---:|
+| Partial | 111,149,056 | 462,856 | 5.20727437 |
+| Lossless | 160,003,584 | 0 | 5.20727437 |
+
+The host misses cover the entire test. Perplexity covers just the
+last 32 tokens of each of nine 12,288-token WikiText, C4 and Python
+histories. At each step both runs scored the same known continuation.
+The 288 distributions matched exactly, so their pairwise KL divergence
+was zero. This checks the effect of cache storage within Cordite.
+The [broader quality results](#quality-and-agent-results) use separate runs and references.
+
+Each of the 559 vectors contained 248,320 finite scores. Alongside the
+288 text positions, the test compared one prefill, one MTP draft and
+five verification positions, 32 steps in each of eight concurrent slots
+and eight steps after a synthetic million-token prompt. That prompt
+uses mostly one repeated token with sparse substitutions to exercise
+the long KV path. It does not measure retrieval accuracy.
+
+All **31 paired xhigh chat requests** matched on messages, finish
+reasons, token usage and speculative counts after excluding generated
+tool call IDs. The in-process API used seed 42. The two image checks
+allowed 1,024 output tokens and the other cases allowed 192. The tests
+also verified three client tool calls with exact arguments, the color
+order in PNG and JPEG images and a salted repeat that reused 12,330
+tokens. Each run generated 5,355 tokens. This compares sampled outputs
+on fixed cases, with no claim about untested prompts or schedules.
+
+See `cpu_compression_parity_2026_12_31` in the [aggregate data](3090-nvlink.json).
+
+### Automatic launch on the combined checkpoint
+
+The [one-command test](RELEASE_CHECKS.md#automatic-launch-check)
+started the combined QAT and BF16 checkpoint on two 24 GiB RTX 3090s
+with NVLink and 32 GiB of host RAM. The worker already had a 28 GiB
+soft threshold, 29 GiB hard limit and no swap. No separate engram
+directory or TOML file was supplied.
+
+The launcher reported 32,034 MiB of available RAM and 24,121 MiB free
+on each GPU. It selected the 27,136 MiB compressed cache, eight slots,
+vision on GPU 0, sharded MTP embeddings and 8,192-row prefill. The
+server reported 1,048,576 context positions and all 160,003,584 BF16
+rows resident. The health endpoint was ready after **167.67 seconds**
+in one launch. Filesystem caches were uncontrolled.
+
+All five HTTP checks matched the uncompressed reference above, including
+a client tool call, two images and a repeated text request. The repeat
+reused 12,330 tokens. There were no engram misses, planned disk reads,
+inference errors or hard memory limit events. These checks exercised
+the xhigh default without specifying effort on the requests. The
+alternate vision placement, reduced-memory layouts and display reserves
+were tested with simulated inputs. This run used an existing worker
+scope and both GPUs were idle at startup.
 
 ## Host RAM and engram speed
 
@@ -515,7 +925,7 @@ fresh text. Median end-to-end time went from 2.70 to 4.33 seconds.
 Once those rows were in cache, both BF16 setups returned a first token
 in about 1.2–1.3 seconds. Prefix reuse was disabled on every request.
 
-On December 30 we ran the same executable, GPUs, NVLink connection
+We ran the same executable, GPUs, NVLink connection
 and local NVMe storage for all three profiles. The container stayed at
 32 GiB. We simulated a smaller allocation with a tighter cgroup around
 the entire benchmark, including the server, client and filesystem cache.
@@ -583,8 +993,8 @@ a poor basis for predicting the cost of unseen prose.
 The two BF16 runs matched response digests, output lengths and MTP
 counts on **63/63** paired requests. Across the five inventory lengths,
 pooled BF16 decode rates differed by at most 0.3% at each length.
-The FP8 run reproduced all 45 response digests from the earlier FP8
-context sweep. In the new comparison FP8 matched BF16 on 12/63
+The FP8 run reproduced all 45 response digests from the FP8
+context sweep. In the RAM comparison FP8 matched BF16 on 12/63
 response digests, including 9/63 that also matched MTP counters and
 output lengths. Different sampled continuations can affect decode
 rates. A different digest says nothing about which answer was better.
@@ -602,7 +1012,7 @@ by 33% and raised median prefill by 49% on fresh text. Linux reported
 about 0.10 seconds and 84% of the read traffic. Warm repeats took
 slightly longer with direct reads at both sizes.
 
-This is a separate comparison using one new binary and the same
+This is a separate comparison using one binary and the same
 unaltered BF16 checkpoint, local NVMe, public documents, execution
 settings and [whole-workload budgets](#host-ram-and-engram-speed)
 as above. Each profile started once with zero checkpoint file pages
@@ -677,7 +1087,7 @@ deployments, try direct batches with standard graph sizes and GPU row
 caching off. Check both first encounters and repeats on local hardware.
 
 See the [loader settings](SERVING.md#bf16-prefill-io),
-[layout analysis](RESEARCH.md#can-a-page-hold-all-the-rows-for-a-token--2026-12-30),
+[layout analysis](RESEARCH.md#disk-layout),
 [replay instructions](RELEASE_CHECKS.md#bf16-prefill-read-experiments)
 and `bf16_prefill_reads_2026_12_30` in the [aggregate data](3090-nvlink.json).
 
@@ -695,7 +1105,7 @@ The original combined checkpoint stayed on the first NVMe. We
 to a Kingston KC3000 on a different storage path. Both paths used ext4
 with 4 KiB blocks and accepted 512-byte direct reads. The export verified
 all 128 table tensors and three lookup tensors by SHA-256. The second
-copy uses aligned engram files. The original predates that layout.
+copy uses aligned engram files. The combined files were unaligned.
 The results include both file layout and drive differences.
 
 | GiB | BF16 source and reader | Ready | Fresh TTFT | Fresh prefill | Fresh decode | Read MiB/request | Repeat TTFT |
@@ -727,7 +1137,7 @@ second drive the 8K inventory tasks reached 10,854 and 10,816 median
 prefill tokens/s at 16 and 32 GiB respectively. Those repetitive inputs
 reuse far more rows than the fresh documents. Performance also varied
 between sessions. The same 16 GiB combined direct configuration took
-2.405 s in the earlier run and 2.793 s here. Use the paired measurements
+2.405 s in the read-path test and 2.793 s in the drive test. Use the paired measurements
 as evidence for this workload, with no guarantee of the same gain under
 other storage loads or concurrent requests.
 
@@ -829,9 +1239,9 @@ nine. Its repeats also slowed by 52 ms despite zero planned storage
 reads. The combination saved 18 ms over direct batches at 32 GiB.
 
 These are small differences relative to observed variation. In the
-[previous session](#rolling-prompt-staging) direct batches with staging
+[staging comparison](#rolling-prompt-staging) direct batches with staging
 at the same depth reached 6,810 and 8,221 tokens/s, slightly above both
-new combined results. The sessions used different builds. This trial
+combined results. The sessions used different builds. This trial
 does not establish a repeatable speedup. Manual TOML keeps these
 options off when omitted. Automatic BF16 serving selects the streaming
 reader and enables early prefetch on eligible peer configurations.
@@ -847,117 +1257,391 @@ sequence. No profile hit its hard memory limit.
 
 See `bf16_continuous_reads_2026_12_30` in the [aggregate data](3090-nvlink.json).
 
-## Lossless BF16 cache
+## FP8 storage and GPU caching
 
-The [lossless encoder](RESEARCH.md#lossless-bf16-rows) reduced the
-original BF16 payload from 38.15 to 26.28 GiB. A separate scan verified
-all 160,003,584 rows bit for bit. The full table fits the 26.5 GiB
-cache budget. The partial cache holds 111,149,056 uncompressed rows.
+The [FP8 profile](DEPLOYMENT.md#measured-fp8-profile) fits the table in
+19.07 GiB and permits mapped GPU lookup. The table values differ from
+BF16. Compare [quality](#what-changes-with-the-engram-table) separately
+from lookup speed. Each test below has its own control.
 
-| BF16 cache | Ready | Fresh TTFT | Fresh prefill | Fresh decode | Repeat TTFT | Repeat prefill | Repeat decode |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Partial | 100.4 s | 1.626 s | 7,613 | 253.5 | 1.300 s | 9,537 | 258.4 |
-| Lossless | 160.0 s | 1.272 s | 9,744 | 260.4 | 1.163 s | 10,664 | 260.4 |
+### Bundled FP8 engram reconstruction
 
-These [matched trials](RELEASE_CHECKS.md#lossless-bf16-cache) used
-one executable and the same 32 GiB setup, with a 29 GiB hard limit
-and no swap. Only `engram_compress` changed. Both used the Kingston
-BF16 source, staging, full context, eight slots, vision, MTP, xhigh,
-seed 42 and a 192-token cap. The partial cache used continuous direct
-reads at depth 1,024 and early prefetch. The complete cache decoded
-rows in RAM. Each profile started once with cold checkpoint files and
-warmed its cache before accepting traffic.
+We tested the opt-in FP8 path on CPU. We compared
+all **160,003,584 rows** in the QAT checkpoint with the corresponding
+original BF16 rows. This is a weight reconstruction test. See the [paired quality tests](#what-changes-with-the-engram-table) for effects on predictions.
 
-Ready includes startup and warmup. TTFT and prefill are medians for
-nine fresh documents of about 12K tokens each and then the same nine
-again. Both passes bypassed prefix reuse. Decode pools tokens after
-the first over their combined decode time. Rates are tokens/s.
+| Storage, decimal GB | Default BF16 | Bundled FP8 |
+|---|---:|---:|
+| Text trunk | 24.14 | 24.14 |
+| Selected engram table | 40.96 | 20.48 |
+| Text trunk plus engrams | 65.10 | 44.62 |
+| Safetensors with separate BF16 source | 160.88 | 47.23 |
+| Safetensors with one checkpoint | 67.71 | 47.23 |
 
-**Fresh prefill rose 28.0% and median TTFT fell 354 ms (21.7%).**
-All nine fresh documents and all nine repeats reached the first token
-sooner. On fresh text, 431,507 host misses and 423,034 planned block
-reads fell to zero. Whole-process storage reads averaged 27.58 MiB
-and 0.21 MiB per fresh request respectively. The latter counter can
-include files unrelated to the engram table.
+The [single-directory export](../README.md#build-a-single-bf16-engram-checkpoint)
+keeps the original BF16 row bytes and drops the redundant FP8 table.
+Its 32,346 tensor payloads occupy 67,708,376,568 bytes before headers.
+This saves disk space. RAM requirements for a given cache size stay
+the same.
 
-The cost was 59.6 seconds more startup time. The measured CPU unpack
-overhead was small enough to retain a net gain on these documents.
-The complete table also skips sorting misses, LRU updates and indexing
-repeated rows. The measurements cannot isolate how much each shortcut
-contributed. On the nine more repetitive inventory tasks, median TTFT
-increased 0.7%. At 8K and 16K their median prefill rates fell from
-11,381 and 11,251 to 11,299 and 11,155 tokens/s. The partial setup
-ran first and both profiles ran once. Timing can vary across sessions.
+The FP8 table already ships inside the QAT checkpoint. Selecting it
+removes the need for the separate 113.65 GB original checkpoint at
+inference time. The smaller table can fit in a 19,532 MiB host payload,
+plus about 153 MiB of cache metadata. The CPU tests used small caches
+and streamed the comparison. A separate serving check below used the
+full FP8 cache.
 
-All 27 paired timed requests matched on response digest, generated
-length and MTP counters. All six salted prefix checks reproduced their
-uncached responses with 0, 8,192 and 0 tokens reused per sequence.
-Neither profile hit the memory limit or reported inference errors.
+| Statistic across 20,480,458,752 elements | Result |
+|---|---:|
+| Relative L2 error | 2.67009% |
+| Cosine similarity | 0.99964355 |
+| Mean absolute error | 0.00443453 |
+| Root mean square error | 0.00657984 |
+| Maximum absolute error | 0.0859375 |
 
-See `bf16_lossless_2026_12_30` in the [aggregate data](3090-nvlink.json).
+We paired the 128 shards by number and the rows by offset. The native
+decoder multiplies E4M3FN values by the checkpoint scale
+0.005126953125, then rounds to BF16. The scan read up to 8,192 rows
+per chunk, rejected nonfinite values and accumulated sums in FP64.
+Relative L2 is the norm of the difference divided by the norm of the
+original table. Cosine similarity uses the flattened tables. Neither
+metric measures model accuracy. The 2.67% figure cannot be interpreted
+as a predicted percentage change in accuracy.
 
-### CPU compression inference parity
+All finite byte values matched CPU PyTorch bit for bit at seven scales.
+The two nonfinite encodings matched PyTorch's NaN classification and
+the native path rejects them. We also checked 2,048 real rows, including
+the first and last in every shard. All 262,144 expanded BF16 elements
+matched PyTorch exactly. See the [engram checks](RELEASE_CHECKS.md#checking-the-engram-source)
+and the `engram_reconstruction_2026_12_29` entry in the
+[aggregate file](3090-nvlink.json).
 
-On December 31, the [two-process comparison](RELEASE_CHECKS.md#cpu-compression-inference-parity)
-found **zero bit differences in 138,810,880 logits**. Each run used
-the same QAT weights, original BF16 engrams, 27,136 MiB row budget,
-[execution settings](DEPLOYMENT.md#warm-bf16-profile) and CUDA build.
-The first process explicitly disabled compression. The second used
-the warm BF16 default. Neither reached the 29 GiB hard memory limit.
+### Full FP8 cache check
 
-| BF16 cache | Resident rows | Host misses | Continuation perplexity |
+We ran the same four synthetic Chat Completions requests
+before and after switching the two-GPU server to FP8 engrams. Both
+runs used a 27,136 MiB host row budget, `--warm`, zero GPU hot rows,
+eight slots, vision enabled, full context, MTP and default xhigh
+sampling. The FP8 cache stopped at the table size. After warmup
+`/server_info` reported capacity for all 160,003,584 rows.
+
+| Observation | Original BF16 | Bundled FP8 |
+|---|---:|---:|
+| Host engram hits | 40,717 | 43,104 |
+| Host engram misses | 2,403 | 0 |
+| Repeated prompt tokens reused | 762 / 763 | 762 / 763 |
+| Median decode tokens/s across four requests | 342.64 | 355.53 |
+| Median time to first token, three fresh prompts | 166.91 ms | 308.33 ms |
+
+The three inventory prompts had 768, 769 and 763 tokens. We repeated
+the third with the same private cache salt. Each response reached its
+96-token limit. Both servers also generated a separate client tool call
+with the expected integer argument. No tool ran. Process anonymous
+resident memory fell by 7.48 GiB between snapshots. Linux can use
+the freed memory for file pages.
+
+This verifies full warmup and cache use. A host miss can be served by
+the filesystem cache. It does not imply a physical disk read. The BF16
+server was already serving traffic and the FP8 run started immediately
+after a restart on a different build. Timings include startup effects, the
+sample is small and generation can vary. The [paired engram checks](#what-changes-with-the-engram-table)
+measure quality separately. The [RAM comparison](#host-ram-and-engram-speed)
+measures matched serving workloads.
+
+### Automatic GPU row cache
+
+The [automatic mode](SERVING.md#automatic-gpu-row-cache) passed a
+paired GPU test. With the 128 MiB FP8 host cache,
+21 final-position buffers of 248,320 logits each matched byte for
+byte between GPU caching off and on. Cases included two 1,024-token
+Tensor Core chunks, eight interleaved lanes and a fresh request after
+switching to long KV and back. The second pass over 2,048 tokens
+recorded 32,768 GPU hits and zero row uploads. This comparison holds
+engram precision fixed. It does not compare FP8 with BF16.
+
+We then tested the HTTP server with a 512 MiB warmed FP8 host cache,
+eight slots, vision, long context enabled, MTP and default xhigh
+sampling. We ran the host-only server first, followed by automatic
+mode on the same build. For each length we sent one initial prompt
+and six repeats, bypassing prefix reuse with an empty cache salt.
+The synthetic inventory prompts used 42 and 172 bins. All responses
+reached the 160-token limit. Both modes also returned the correct
+typed argument on a separate client function request.
+
+| Prompt tokens | Median over six repeats | GPU cache off | Automatic | Change |
+|---:|---|---:|---:|---:|
+| 846 | Prefill tokens/s | 4,712 | 4,756 | +0.9% |
+| 846 | Decode tokens/s | 339.38 | 346.49 | +2.1% |
+| 3,312 | Prefill tokens/s | 7,538 | 7,488 | −0.7% |
+| 3,312 | Decode tokens/s | 327.85 | 318.39 | −2.9% |
+
+Automatic mode started with 670 MiB per card inside the KV pools and
+96 and 992 MiB of extra allocations. Free VRAM changed during graph
+capture and use. The extra allocations can shrink during a run.
+Over the twelve repeats we counted 425,720 GPU hits and 6,680 uploads.
+Host lookups fell from 431,888 to 6,680. Host misses increased from
+1,827 to 3,809. A GPU hit skips the host LRU update. Sampled text,
+speculative acceptance and row addresses can also differ between runs.
+The result does not establish faster generation or fewer storage reads.
+The small host budget here differs from the full FP8 warmup above.
+See `automatic_hot_2026_12_29` in the [aggregate file](3090-nvlink.json)
+and the [GPU verification commands](RELEASE_CHECKS.md).
+
+### GPU lookup with the full FP8 table
+
+We compared the CPU directory in `hot_mib = "auto"`
+with [GPU lookup](SERVING.md#gpu-lookup-for-a-full-fp8-table) in
+`hot_mib = "device"`. Both used the full FP8 host table, eight
+slots, vision, NVLink and Tensor Core prefill.
+
+The [startup comparison](RELEASE_CHECKS.md) used the same loaded model
+for both paths. All 248,320 logits at each of 45 positions matched the
+host reference byte for byte on first use and replay. Cases covered
+32 decode positions, five verification positions and eight independent
+lanes. The check switched to long KV and back without generating a
+full-length context.
+
+| Median tokens/s | Host lookup | GPU lookup | Change |
 |---|---:|---:|---:|
-| Partial | 111,149,056 | 462,856 | 5.20727437 |
-| Lossless | 160,003,584 | 0 | 5.20727437 |
+| 1,024-token fixed prefill | 10,361.3 | 10,420.7 | +0.57% |
+| Teacher-forced decode | 158.28 | 158.22 | −0.04% |
+| 846-token HTTP prefill | 4,846.6 | 4,875.8 | +0.60% |
+| 846-token HTTP decode | 351.65 | 344.52 | −2.03% |
+| 3,312-token HTTP prefill | 7,811.5 | 7,844.9 | +0.43% |
+| 3,312-token HTTP decode | 317.79 | 319.76 | +0.62% |
 
-The host misses cover the entire test. Perplexity covers just the
-last 32 tokens of each of nine 12,288-token WikiText, C4 and Python
-histories. At each step both runs scored the same known continuation.
-The 288 distributions matched exactly, so their pairwise KL divergence
-was zero. This checks the effect of cache storage within Cordite.
-The [broader quality results](#quality-and-agent-results) use separate runs and references.
+The HTTP runs used host lookup followed by GPU lookup, on
+opposite sides of a restart. They used the same inventory prompts as
+the 512 MiB experiment, with one initial request and six measured
+repeats per length, an empty cache salt, xhigh sampling, MTP and
+160 output tokens. These runs include normal sampling variation and
+GPU cache resizing. The fixed-token test bypasses sampling. Neither
+test establishes a general speedup.
 
-Each of the 559 vectors contained 248,320 finite scores. Alongside the
-288 text positions, the test compared one prefill, one MTP draft and
-five verification positions, 32 steps in each of eight concurrent slots
-and eight steps after a synthetic million-token prompt. That prompt
-uses mostly one repeated token with sparse substitutions to exercise
-the long KV path. It does not measure retrieval accuracy.
+After graph and image use, the packed cache settled at **17,508,000
+slots** in 2,204 MiB across both cards, including tags. The
+2,300 MiB BF16 cache held 9,420,800 slots with host tags. These figures
+measure capacity. Both runs kept the full FP8 table in RAM.
+See `device_lookup_2026_12_29` in the
+[aggregate data](3090-nvlink.json) for individual HTTP results.
 
-All **31 paired xhigh chat requests** matched on messages, finish
-reasons, token usage and speculative counts after excluding generated
-tool call IDs. The in-process API used seed 42. The two image checks
-allowed 1,024 output tokens and the other cases allowed 192. The tests
-also verified three client tool calls with exact arguments, the color
-order in PNG and JPEG images and a salted repeat that reused 12,330
-tokens. Each run generated 5,355 tokens. This compares sampled outputs
-on fixed cases, with no claim about untested prompts or schedules.
+### Prefill by prompt length with GPU lookup
 
-See `cpu_compression_parity_2026_12_31` in the [aggregate data](3090-nvlink.json).
+The 10,421 tokens/s startup measurement above times a single 1,024-row
+forward pass. For HTTP prefill the table uses time to first token. All
+251,904 input tokens went through Tensor Core prefill with BF16 KV,
+zero prefix reuse, zero host row misses and zero request errors.
 
-### Automatic launch on the combined checkpoint
+| Input tokens | Graph widths | Warm tokens/s |
+|---:|---|---:|
+| 1,024 | 1 × 1,024 | 10,341 |
+| 8,192 | 1 × 8,192 | 11,774 |
+| 16,384 | 2 × 8,192 | 11,227 |
 
-The [one-command test](RELEASE_CHECKS.md#automatic-launch-check)
-started the combined QAT and BF16 checkpoint on two 24 GiB RTX 3090s
-with NVLink and 32 GiB of host RAM. The worker already had a 28 GiB
-soft threshold, 29 GiB hard limit and no swap. No separate engram
-directory or TOML file was supplied.
+The 1K and 8K cases used ID `1000 + (7919 * i + 1) % 30001` at
+position `i`. We divided length by median time over five requests
+after one warmup, requesting 64 output tokens. At 16K we used the
+three [prefill fixtures](../tests/prefill.py) with 16 output tokens,
+pooling 49,152 input tokens per round and taking the median of three
+warm rounds. All used temperature 1, top-k 20, top-p 0.95, seed 42,
+EOS ignored and an empty cache salt. Output IDs repeated exactly
+within each fixture. Individual server times in seconds are under
+`prefill_lengths_2026_12_29` in the [aggregate data](3090-nvlink.json).
 
-The launcher reported 32,034 MiB of available RAM and 24,121 MiB free
-on each GPU. It selected the 27,136 MiB compressed cache, eight slots,
-vision on GPU 0, sharded MTP embeddings and 8,192-row prefill. The
-server reported 1,048,576 context positions and all 160,003,584 BF16
-rows resident. The health endpoint was ready after **167.67 seconds**
-in one launch. Filesystem caches were uncontrolled.
+### Single-stream decode and prepared weights
 
-All five HTTP checks matched the uncompressed reference above, including
-a client tool call, two images and a repeated text request. The repeat
-reused 12,330 tokens. There were no engram misses, planned disk reads,
-inference errors or hard memory limit events. These checks exercised
-the xhigh default without specifying effort on the requests. The
-alternate vision placement, reduced-memory layouts and display reserves
-were tested with simulated inputs. This run used an existing worker
-scope and both GPUs were idle at startup.
+The control uses mapped GPU lookup. Both builds ran on the same
+NVLink pair, control first. Both used eight slots, vision, MTP,
+full-context support, Tensor Core prefill and a fully warmed FP8
+engram table. The tuned profile enabled
+[`group_verify`, `shard_draft`, `prepare_prefill` and `pool_only`](SERVING.md#optional-execution-settings).
+It kept the usual shortlist copy. No sampling or precision changes.
+
+| Prompt tokens | Control decode | Tuned decode | Change | Control prefill | Tuned prefill |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 330.04 | 345.17 | +4.58% | 10,008 | 10,085 |
+| 8,192 | 303.20 | 324.01 | +6.86% | 11,519 | 11,771 |
+| 16,384 | 283.76 | 287.20 | +1.21% | 11,363 | 11,459 |
+
+Rates are medians in tokens/s for the [inventory workload](RELEASE_CHECKS.md#single-stream-execution-check).
+At each length one warmup preceded six seeds, 42 through 47. Each
+request generated 192 tokens using xhigh and the default thinking
+sampler. Prefix lookup was bypassed. Decode excludes the first token.
+Prefill uses server time to first token. All 21 pairs including warmups
+matched the complete response message digest, proposal counts, accepted
+counts and round counts. The tuned profile decoded faster on 6/6, 6/6 and
+4/6 measured pairs respectively. Median within-pair gains were 4.63%,
+3.71% and 1.88%. Changes in the table compare medians across seeds.
+The launches were sequential and the sample is small, particularly
+for the 16K result.
+
+The tuned profile used 186 MiB per GPU for 2,955,072 packed hot rows in
+total. The control had 17,508,000 slots. Prepared weights used
+484 MiB per card from the same pool. Removing the extra allocation
+released 864 MiB on the second GPU relative to the original profile.
+Free memory with tuning enabled measured 467 and 1,360 MiB.
+The RAM table remained resident. A separate repeat reused 921 of 922
+prompt tokens. A two-color image and a typed client tool call passed.
+
+#### Isolating speculative work
+
+The [fixed-history run](../tests/decode_profile.cpp) uses the same
+tuned executable with different execution settings, a 512 MiB
+host row cache and no GPU rows. Each timed round launches four
+draft proposals and one five-position verification. All successors
+are fixed. Results are mean milliseconds per round over 32 rounds
+after ten settling rounds. Lower is faster.
+
+| Variant | 1K | 8K | 16K |
+|---|---:|---:|---:|
+| Warm control | 13.315 | 14.118 | 14.012 |
+| Group repeated experts | 12.867 | 13.472 | 13.561 |
+| Shard draft embeddings | 13.280 | 13.897 | 13.989 |
+| Direct mapped shortlists | 14.196 | 14.758 | 14.857 |
+| Prepare prefill weights | 13.380 | 14.009 | 14.257 |
+| All four options | 13.699 | 14.316 | 14.442 |
+| Restored control | 13.470 | 14.079 | 14.146 |
+
+Relative to the mean of the two warm controls at each length, the
+median reduction across lengths was 3.92% for grouped experts and
+0.84% for sharded embeddings. Direct host writes increased latency
+by 5.52%. The full combination regressed by 2.29%. This motivated
+keeping direct writes off. The isolated prefill option changes prefill
+work only. The HTTP test measures the combined serving configuration.
+
+An instrumented pass measured about 2.29 ms per round in the rank-zero
+vocabulary projections at all three lengths. The difference between
+the synchronous host calls and the CUDA event intervals was 71–83 µs
+per round, including input preparation and launch overhead. These
+measurements exclude host sampling. We kept the synchronization before
+each sampling decision.
+
+Each variant and the restored control matched the cold reference on
+100 complete 248,320-score FP32 vectors and 96 shortlists, byte for
+byte. This includes both KV layouts and all four draft depths.
+Startup also compared 45 full vectors across the automatic and mapped
+lookup paths. These fixtures test equivalence to the engine's existing
+arithmetic. They do not establish equivalence to a BF16 checkpoint or
+measure general task accuracy. Individual rates and round timings are
+under `solo_execution_2026_12_29` in the [aggregate data](3090-nvlink.json).
+
+## Context and speculative decode
+
+This comparison uses the [FP8 settings](DEPLOYMENT.md#measured-fp8-profile).
+For each build we repeated the workload three times in the same warm
+process. The [profiling run](DECODE_PROFILE.md#where-verification-time-goes)
+measured target verification at widths two through five. The sampled
+[context workload](RELEASE_CHECKS.md#context-and-verification-profiling)
+uses a separate prompt for each of three tasks at five lengths. Writing
+and code reach the 192-token cap. The client tool can stop earlier.
+Each count includes thinking. The inventory filler is synthetic and
+the client tool calls never reach an external service.
+
+### FP8 throughput by context length
+
+These rates use all three kernels. Prefill and task decode are medians in tokens/s.
+The [live BF16 run](#live-bf16-throughput) uses a different engram source.
+
+| Prompt tokens | Prefill (tokens/s) | Writing | Code | Client tool | Pooled decode |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 9,479 | 227.7 | 242.7 | 331.6 | 243.2 |
+| 8,192 | 10,738 | 242.1 | 227.6 | 313.0 | 241.5 |
+| 16,384 | 10,488 | 229.7 | 214.7 | 296.6 | 229.5 |
+| 65,536 | 9,826 | 238.6 | 225.3 | 262.7 | 235.6 |
+| 261,120 | 8,831 | 209.1 | 200.2 | 219.8 | 207.4 |
+
+### Sampled throughput with three kernel changes
+
+We enabled `stripe_mix`, `scan_index` and `batch_select` together on
+the [prepared weight profile](#single-stream-decode-and-prepared-weights).
+Both builds had the full FP8 engram table in RAM and 186 MiB per GPU
+for hot rows. The [fixed-ID sweeps](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing)
+isolate the three changes. The HTTP comparison includes the sampler,
+speculation, scheduling and actual stopping behavior.
+
+Each entry shows **kernels off → on in decode tokens/s** with MTP enabled.
+The first three columns are medians of three requests at xhigh and
+seed 42 with prefix reuse disabled. The pooled column divides all
+tokens after the first token of each response by total decode time
+across all nine requests at the indicated length.
+
+| Prompt tokens | Writing | Code | Client tool | Pooled | Pooled change |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 229.3 → 227.7 | 239.7 → 242.7 | 323.6 → 331.6 | 239.1 → 243.2 | +1.7% |
+| 8,192 | 238.8 → 242.1 | 221.9 → 227.6 | 305.0 → 313.0 | 236.3 → 241.5 | +2.2% |
+| 16,384 | 225.6 → 229.7 | 211.4 → 214.7 | 290.2 → 296.6 | 224.3 → 229.5 | +2.3% |
+| 65,536 | 228.9 → 238.6 | 214.5 → 225.3 | 250.7 → 262.7 | 224.6 → 235.6 | +4.9% |
+| 261,120 | 186.3 → 209.1 | 178.5 → 200.2 | 194.2 → 219.8 | 184.9 → 207.4 | +12.2% |
+
+Decode was faster in 43 of 45 matched requests and 14 of 15 case
+medians. The 1K writing median fell 0.7%. The 1K tool case produced
+only 44 tokens and ranged from 287 to 333 tokens/s on the tuned build.
+All 45 message digests, prompt and generated counts, proposal counts,
+accepted counts and round counts matched. Tool IDs are request-specific
+and excluded from digests. Every tool request returned the expected
+function and numeric argument.
+
+**Prefill was slower in this comparison.** The table gives median
+prompt tokens/s across the nine requests at each length. Both runs
+used three consecutive passes per build in the same task order.
+The 8K median for each pass went from 11,622 to 11,199 to 10,749 on
+the control and 11,646 to 10,716 to 10,585 on the tuned build.
+The runs were sequential and performance varied over time. These
+measurements cannot separate code effects from run order.
+
+| Prompt tokens | Kernels off, prefill | Kernels on, prefill | Change |
+|---:|---:|---:|---:|
+| 1,024 | 9,543 | 9,479 | −0.7% |
+| 8,192 | 11,199 | 10,738 | −4.1% |
+| 16,384 | 10,837 | 10,488 | −3.2% |
+| 65,536 | 10,047 | 9,826 | −2.2% |
+| 261,120 | 8,871 | 8,831 | −0.5% |
+
+The inventory check reports medians across six seeds. The first request at each length is
+a warmup. The tuned build improved decode for 17 of the 18 measured
+pairs. All 21 message digests and MTP counters matched, including
+warmups. Separate spatial vision and client function checks passed.
+
+| Inventory | Control decode | Tuned decode | Kernels off, prefill | Kernels on, prefill |
+|---|---:|---:|---:|---:|
+| 1,024 | 339.95 | 345.41 | 9,668 | 9,345 |
+| 8,192 | 315.44 | 323.51 | 10,981 | 10,620 |
+| 16,384 | 285.05 | 293.47 | 10,521 | 10,339 |
+
+After 66 seconds idle, repeating the same six seeds on the tuned build
+gave 9,948 / 11,590 / 10,998 prefill tokens/s at 1K / 8K / 16K and
+354.52 / 330.76 / 297.72 decode tokens/s. The 21 responses and MTP
+counts matched again. This extra run illustrates variability on one
+build. The paired comparison uses consecutive runs
+for both builds. See `context_decode_2026_12_29` in the [aggregate data](3090-nvlink.json).
+
+### How acceptance affects the inventory workload
+
+These measurements include speculative decoding. The rate counts
+generated tokens after the first token, divided by decode time.
+A proposal contributes to delivered throughput only if accepted.
+The inventory control has all three switches off. Each row covers six
+seeds with 192 generated tokens each, excluding warmup. Acceptance pools accepted and proposed draft
+tokens. The last column divides total decode time by total MTP rounds.
+
+| Prompt | Median tokens/s | Pooled tokens/s | Acceptance | Median rounds | ms/round |
+|---:|---:|---:|---:|---:|---:|
+| 1,024 | 339.95 | 340.55 | 89.6% | 41 | 13.57 |
+| 8,192 | 315.44 | 301.37 | 82.7% | 42.5 | 13.78 |
+| 16,384 | 285.05 | 292.79 | 81.1% | 46.5 | 14.08 |
+
+From 8K to 16K the median fell 9.6%, but pooled throughput fell
+only 2.8%. The 8K runs used 39–61 rounds each and the 16K runs used
+42–51. Their totals were 276 and 278. With only six seeds a slow
+outlier changes the pooled number much more than the median. These
+measurements give no evidence of a fixed 16K threshold.
+
+## Offline BF16 lookup comparisons
+
+The serving profile expands compressed BF16 on the CPU. These GPU
+variants are test targets only. They require pinned host storage and
+GPU workspace. Faster isolated unpacking and fewer reads did not
+consistently reduce time to first token in the full model.
 
 ## GPU lookup of lossless rows
 
@@ -1008,7 +1692,7 @@ for 18 samples per cell. TTFT and prefill
 are medians. Decode pools tokens after the first over total decode
 time. Rates are tokens/s. This measures the in-process chat handler
 after warmup. Compare rows within this table separately from the
-earlier HTTP run.
+HTTP benchmark.
 
 Each implementation matched the CPU reconstruction on 32,768 row
 lookups per GPU, including 42 exception lookups. Two passes matched
@@ -1093,543 +1777,226 @@ the original BF16 model, concurrent throughput or long-context speed.
 
 The [test procedure](RELEASE_CHECKS.md#full-table-parallel-lookup)
 uses a 32 GiB container with a 28 GiB reclaim threshold, 29 GiB hard
-limit and zero swap. The initial attempt to start the second process
-in the same memory group after the HTTP trial exceeded the startup
-guard's budget. It exited before loading the table. The separate
-run used the same limits in a fresh group. No memory limit was raised.
+limit and zero swap. Each process used a separate memory group.
+Reusing the HTTP group exceeded the startup guard’s budget.
 See `parallel_lookup_2026_12_30` in the [aggregate data](3090-nvlink.json).
 
-## Context and speculative decode
+## Quality and agent results
 
-Measured December 29 with the [FP8 settings](DEPLOYMENT.md#measured-fp8-profile).
-For each build we repeated the workload three times in the same warm
-process. The [profiling run](DECODE_PROFILE.md#where-verification-time-goes)
-measured target verification at widths two through five. The sampled
-[context workload](RELEASE_CHECKS.md#context-and-verification-profiling)
-uses a separate prompt for each of three tasks at five lengths. Writing
-and code reach the 192-token cap. The client tool can stop earlier.
-Each count includes thinking. The inventory filler is synthetic and
-the client tool calls never reach an external service.
+Both Cordite rows use QAT-HAWQ experts. The FP8 agent evaluation uses
+the [measured FP8 profile](DEPLOYMENT.md#measured-fp8-profile). Choice
+and distribution tests use offline scorers. The sampled agent runs
+vary in build and cache settings as well as engram precision.
 
-### Historical FP8 rates
+| Configuration | MMLU-Pro | BBH deduction | BFCL matched | BFCL full | PPL | KL from BF16 |
+|---|---:|---:|---:|---:|---:|---:|
+| Transformers BF16 | 58.29% | 63.6% | — | — | 3.4182 | 0 |
+| Cordite QAT, BF16 engrams | 59.18% | 60.0% | 94/200 | 338/800 | 3.3736 | 0.05270 |
+| Cordite QAT, FP8 engrams | 59.24% | 57.6% | 79/200 | 322/800 | 3.3778 | 0.05401 |
+| llama.cpp Unsloth | 57.50% | 66.0% | 89/200 | — | 3.4204 | 0.03624 |
+| Strata Balanced v3 | 57.90% | 59.2% | 79/200 | — | 3.3651 | 0.03706 |
 
-This table previously appeared in the README. It shows the tuned side
-of the paired FP8 run. Prefill and task decode are medians in tokens/s.
-The [live BF16 run](#live-bf16-throughput) uses a different engram source.
+- **MMLU-Pro** covers [12,032 test questions](#complete-mmlu-pro-test-split).
+  **BBH** covers [250 seven-object deduction questions](#seven-object-logical-deduction).
+  Both use two demonstrations, thinking off and ranking over valid answer letters.
+- **BFCL** measures execution across multiple turns with xhigh thinking.
+  The [matched subset](#extended-matched-bfcl-results) contains 50 cases
+  from each of four categories. Only Cordite completed the
+  [full 800-episode Multi-Turn split](#multi-turn-tool-execution).
+  The subset overlaps the full run. A dash means unmeasured.
+- **PPL** and **KL** use [102,400 fixed next-token predictions](#extended-distribution-results)
+  over 635 histories. Lower is better. KL is forward divergence from
+  Transformers BF16 in nats per prediction. Each model saw the same
+  histories. A lower perplexity on those continuations can coexist
+  with more disagreement with the reference.
 
-| Prompt tokens | Prefill (tokens/s) | Writing | Code | Client tool | Pooled decode |
-|---:|---:|---:|---:|---:|---:|
-| 1,024 | 9,479 | 227.7 | 242.7 | 331.6 | 243.2 |
-| 8,192 | 10,738 | 242.1 | 227.6 | 313.0 | 241.5 |
-| 16,384 | 10,488 | 229.7 | 214.7 | 296.6 | 229.5 |
-| 65,536 | 9,826 | 238.6 | 225.3 | 262.7 | 235.6 |
-| 261,120 | 8,831 | 209.1 | 200.2 | 219.8 | 207.4 |
+Cordite with FP8 engrams had the highest MMLU-Pro score. The
+BF16 engram run passed the most matched BFCL cases. llama.cpp led on
+deduction and had the lowest KL among the three serving engines. Strata had the lowest pooled perplexity.
+The [weight comparison](#three-engines-on-two-rtx-3090s) accounts for
+the much larger BF16 engram table. The engines used different
+checkpoints, interfaces and drafting methods.
 
-### Sampled throughput with three kernel changes
+Run `python3 scripts/benchmark_summary.py --check` from the source root
+with Python 3.11 or newer. It recalculates the [README rates](../README.md#how-fast),
+this comparison, domain results, RAM profiles, paired speeds and diagnostics
+from the saved aggregates. It also checks both serving examples against the
+recorded execution settings. This command requires no model or GPU.
 
-We enabled `stripe_mix`, `scan_index` and `batch_select` together on
-the [previously selected settings](#single-stream-decode-and-prepared-weights).
-Both builds had the full FP8 engram table in RAM and 186 MiB per GPU
-for hot rows. The [fixed-ID sweeps](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing)
-isolate the three changes. The HTTP comparison includes the sampler,
-speculation, scheduling and actual stopping behavior.
+### What changes with the engram table
 
-Each entry shows **previous → new decode tokens/s** with MTP enabled.
-The first three columns are medians of three requests at xhigh and
-seed 42 with prefix reuse disabled. The pooled column divides all
-tokens after the first token of each response by total decode time
-across all nine requests at the indicated length.
+We ran the same choice and next-token scorers twice.
+Only the engram source changed. Both runs used the same QAT experts,
+input IDs, scorer binaries and 512 MiB host cache. These tests have
+no sampled reasoning, speculative tokens or prefix hits. The table
+reports FP8 minus BF16. A flip can also change one wrong answer to
+another. Intervals are paired 95% bootstrap intervals.
 
-| Prompt tokens | Writing | Code | Client tool | Pooled | Pooled change |
-|---:|---:|---:|---:|---:|---:|
-| 1,024 | 229.3 → 227.7 | 239.7 → 242.7 | 323.6 → 331.6 | 239.1 → 243.2 | +1.7% |
-| 8,192 | 238.8 → 242.1 | 221.9 → 227.6 | 305.0 → 313.0 | 236.3 → 241.5 | +2.2% |
-| 16,384 | 225.6 → 229.7 | 211.4 → 214.7 | 290.2 → 296.6 | 224.3 → 229.5 | +2.3% |
-| 65,536 | 228.9 → 238.6 | 214.5 → 225.3 | 250.7 → 262.7 | 224.6 → 235.6 | +4.9% |
-| 261,120 | 186.3 → 209.1 | 178.5 → 200.2 | 194.2 → 219.8 | 184.9 → 207.4 | +12.2% |
+| Task | BF16 correct | FP8 correct | Changed letters | Gained | Lost | Difference in percentage points |
+|---|---:|---:|---:|---:|---:|---:|
+| MMLU-Pro, 12,032 | 7,121 | 7,128 | 1,525 | 367 | 360 | +0.058 [-0.399, +0.499] |
+| BBH, 250 | 150 | 144 | 26 | 6 | 12 | -2.400 [-5.600, +0.800] |
 
-Decode was faster in 43 of 45 matched requests and 14 of 15 case
-medians. The 1K writing median fell 0.7%. The 1K tool case produced
-only 44 tokens and ranged from 287 to 333 tokens/s on the new build.
-All 45 message digests, prompt and generated counts, proposal counts,
-accepted counts and round counts matched. Tool IDs are request-specific
-and excluded from digests. Every tool request returned the expected
-function and numeric argument.
+The two aggregate accuracy differences were small relative to their
+intervals. On MMLU-Pro, 12.7% of answer letters changed despite the
+seven-question difference in the total.
 
-**Prefill was slower in this comparison.** The table gives median
-prompt tokens/s across the nine requests at each length. Both runs
-used three consecutive passes per build in the same task order.
-The 8K median for each pass went from 11,622 to 11,199 to 10,749 on
-the previous build and 11,646 to 10,716 to 10,585 on the new build.
-The runs were sequential and performance varied over time. These
-measurements cannot separate code effects from run order.
+Both candidates saw the same forced continuations. The reference
+used the original BF16 model in Transformers. The five domains each
+contribute 20,480 predictions. The pooled PPL exponentiates the
+mean token loss across domains.
 
-| Prompt tokens | Previous prefill | New prefill | Change |
-|---:|---:|---:|---:|
-| 1,024 | 9,543 | 9,479 | −0.7% |
-| 8,192 | 11,199 | 10,738 | −4.1% |
-| 16,384 | 10,837 | 10,488 | −3.2% |
-| 65,536 | 10,047 | 9,826 | −2.2% |
-| 261,120 | 8,871 | 8,831 | −0.5% |
-
-The six-seed inventory check immediately following those passes
-measured the following medians. The first request at each length is
-a warmup. The new build improved decode for 17 of the 18 measured
-pairs. All 21 message digests and MTP counters matched, including
-warmups. Separate spatial vision and client function checks passed.
-
-| Inventory | Previous decode | New decode | Previous prefill | New prefill |
+| Domain | BF16 engram PPL | FP8 engram PPL | BF16 engram KL | FP8 engram KL |
 |---|---:|---:|---:|---:|
-| 1,024 | 339.95 | 345.41 | 9,668 | 9,345 |
-| 8,192 | 315.44 | 323.51 | 10,981 | 10,620 |
-| 16,384 | 285.05 | 293.47 | 10,521 | 10,339 |
-
-After 66 seconds idle, repeating the same six seeds on the new build
-gave 9,948 / 11,590 / 10,998 prefill tokens/s at 1K / 8K / 16K and
-354.52 / 330.76 / 297.72 decode tokens/s. The 21 responses and MTP
-counts matched again. This extra run illustrates variability on one
-build. The paired comparison above uses the original consecutive runs
-for both builds. See `context_decode_2026_12_29` in the [aggregate data](3090-nvlink.json).
-
-### How acceptance affects the inventory workload
-
-These measurements include speculative decoding. The rate counts
-generated tokens after the first token, divided by decode time.
-A proposal contributes to delivered throughput only if accepted.
-For a fresh control we repeated the earlier inventory benchmark on
-the same build. Each row covers six seeds with 192 generated tokens
-each, excluding warmup. Acceptance pools accepted and proposed draft
-tokens. The last column divides total decode time by total MTP rounds.
-
-| Prompt | Median tokens/s | Pooled tokens/s | Acceptance | Median rounds | ms/round |
-|---:|---:|---:|---:|---:|---:|
-| 1,024 | 339.95 | 340.55 | 89.6% | 41 | 13.57 |
-| 8,192 | 315.44 | 301.37 | 82.7% | 42.5 | 13.78 |
-| 16,384 | 285.05 | 292.79 | 81.1% | 46.5 | 14.08 |
-
-From 8K to 16K the median fell 9.6%, but pooled throughput fell
-only 2.8%. The 8K runs used 39–61 rounds each and the 16K runs used
-42–51. Their totals were 276 and 278. With only six seeds a slow
-outlier changes the pooled number much more than the median. These
-measurements give no evidence of a fixed 16K threshold.
-
-## Engram storage and kernel experiments
-
-The following experiments track the steps leading up to the December 29
-[FP8 context sweep](#context-and-speculative-decode). Each comparison
-uses its own control. Percentage changes across sections cannot be
-added together.
-
-### Bundled FP8 engram reconstruction
-
-On December 29 we tested the opt-in FP8 path on CPU. We compared
-all **160,003,584 rows** in the QAT checkpoint with the corresponding
-original BF16 rows. This is a weight reconstruction test. The earlier
-Cordite generation and quality measurements used original BF16 engrams.
-
-| Storage, decimal GB | Default BF16 | Bundled FP8 |
-|---|---:|---:|
-| Text trunk | 24.14 | 24.14 |
-| Selected engram table | 40.96 | 20.48 |
-| Text trunk plus engrams | 65.10 | 44.62 |
-| Safetensors with separate BF16 source | 160.88 | 47.23 |
-| Safetensors with one checkpoint | 67.71 | 47.23 |
-
-The [single-directory export](../README.md#build-a-single-bf16-engram-checkpoint)
-keeps the original BF16 row bytes and drops the redundant FP8 table.
-Its 32,346 tensor payloads occupy 67,708,376,568 bytes before headers.
-This saves disk space. RAM requirements for a given cache size stay
-the same.
-
-The FP8 table already ships inside the QAT checkpoint. Selecting it
-removes the need for the separate 113.65 GB original checkpoint at
-inference time. The smaller table can fit in a 19,532 MiB host payload,
-plus about 153 MiB of cache metadata. The CPU tests used small caches
-and streamed the comparison. A separate serving check below used the
-full FP8 cache.
-
-| Statistic across 20,480,458,752 elements | Result |
-|---|---:|
-| Relative L2 error | 2.67009% |
-| Cosine similarity | 0.99964355 |
-| Mean absolute error | 0.00443453 |
-| Root mean square error | 0.00657984 |
-| Maximum absolute error | 0.0859375 |
-
-We paired the 128 shards by number and the rows by offset. The native
-decoder multiplies E4M3FN values by the checkpoint scale
-0.005126953125, then rounds to BF16. The scan read up to 8,192 rows
-per chunk, rejected nonfinite values and accumulated sums in FP64.
-Relative L2 is the norm of the difference divided by the norm of the
-original table. Cosine similarity uses the flattened tables. Neither
-metric measures model accuracy. The 2.67% figure cannot be interpreted
-as a predicted percentage change in accuracy.
-
-All finite byte values matched CPU PyTorch bit for bit at seven scales.
-The two nonfinite encodings matched PyTorch's NaN classification and
-the native path rejects them. We also checked 2,048 real rows, including
-the first and last in every shard. All 262,144 expanded BF16 elements
-matched PyTorch exactly. See the [engram checks](RELEASE_CHECKS.md#checking-the-engram-source)
-and the `engram_reconstruction_2026_12_29` entry in the
-[aggregate file](3090-nvlink.json).
-
-### Full FP8 cache check
-
-On December 29 we ran the same four synthetic Chat Completions requests
-before and after switching the two-GPU server to FP8 engrams. Both
-runs used a 27,136 MiB host row budget, `--warm`, zero GPU hot rows,
-eight slots, vision enabled, full context, MTP and default xhigh
-sampling. The FP8 cache stopped at the table size. After warmup
-`/server_info` reported capacity for all 160,003,584 rows.
-
-| Observation | Original BF16 | Bundled FP8 |
-|---|---:|---:|
-| Host engram hits | 40,717 | 43,104 |
-| Host engram misses | 2,403 | 0 |
-| Repeated prompt tokens reused | 762 / 763 | 762 / 763 |
-| Median decode tokens/s across four requests | 342.64 | 355.53 |
-| Median time to first token, three fresh prompts | 166.91 ms | 308.33 ms |
-
-The three inventory prompts had 768, 769 and 763 tokens. We repeated
-the third with the same private cache salt. Each response reached its
-96-token limit. Both servers also generated a separate client tool call
-with the expected integer argument. No tool ran. Process anonymous
-resident memory fell by 7.48 GiB between snapshots. Linux can use
-the freed memory for file pages.
-
-This verifies full warmup and cache use. A host miss can be served by
-the filesystem cache. It does not imply a physical disk read. The BF16
-server was already serving traffic and the FP8 run started immediately
-after a restart with a new build. Timings include startup effects, the
-sample is small and generation can vary. The [paired engram checks](#what-changes-with-the-engram-table)
-measure quality separately. The [RAM comparison](#host-ram-and-engram-speed)
-measures matched serving workloads.
-
-### Automatic GPU row cache
-
-The [automatic mode](SERVING.md#automatic-gpu-row-cache) passed a
-paired GPU test on December 29. With the 128 MiB FP8 host cache,
-21 final-position buffers of 248,320 logits each matched byte for
-byte between GPU caching off and on. Cases included two 1,024-token
-Tensor Core chunks, eight interleaved lanes and a fresh request after
-switching to long KV and back. The second pass over 2,048 tokens
-recorded 32,768 GPU hits and zero row uploads. This comparison holds
-engram precision fixed. It does not compare FP8 with BF16.
-
-We then tested the HTTP server with a 512 MiB warmed FP8 host cache,
-eight slots, vision, long context enabled, MTP and default xhigh
-sampling. We ran the host-only server first, followed by automatic
-mode on the same build. For each length we sent one initial prompt
-and six repeats, bypassing prefix reuse with an empty cache salt.
-The synthetic inventory prompts used 42 and 172 bins. All responses
-reached the 160-token limit. Both modes also returned the correct
-typed argument on a separate client function request.
-
-| Prompt tokens | Median over six repeats | GPU cache off | Automatic | Change |
-|---:|---|---:|---:|---:|
-| 846 | Prefill tokens/s | 4,712 | 4,756 | +0.9% |
-| 846 | Decode tokens/s | 339.38 | 346.49 | +2.1% |
-| 3,312 | Prefill tokens/s | 7,538 | 7,488 | −0.7% |
-| 3,312 | Decode tokens/s | 327.85 | 318.39 | −2.9% |
-
-Automatic mode started with 670 MiB per card inside the KV pools and
-96 and 992 MiB of extra allocations. Free VRAM changed during graph
-capture and use. The extra allocations can shrink during a run.
-Over the twelve repeats we counted 425,720 GPU hits and 6,680 uploads.
-Host lookups fell from 431,888 to 6,680. Host misses increased from
-1,827 to 3,809. A GPU hit skips the host LRU update. Sampled text,
-speculative acceptance and row addresses can also differ between runs.
-The result does not establish faster generation or fewer storage reads.
-The small host budget here differs from the full FP8 warmup above.
-See `automatic_hot_2026_12_29` in the [aggregate file](3090-nvlink.json)
-and the [GPU verification commands](RELEASE_CHECKS.md).
-
-### GPU lookup with the full FP8 table
-
-On December 29 we compared the CPU directory in `hot_mib = "auto"`
-with [GPU lookup](SERVING.md#gpu-lookup-for-a-full-fp8-table) in
-`hot_mib = "device"`. Both used the full FP8 host table, eight
-slots, vision, NVLink and Tensor Core prefill.
-
-The [startup comparison](RELEASE_CHECKS.md) used the same loaded model
-for both paths. All 248,320 logits at each of 45 positions matched the
-host reference byte for byte on first use and replay. Cases covered
-32 decode positions, five verification positions and eight independent
-lanes. The check switched to long KV and back without generating a
-full-length context.
-
-| Median tokens/s | Host lookup | GPU lookup | Change |
-|---|---:|---:|---:|
-| 1,024-token fixed prefill | 10,361.3 | 10,420.7 | +0.57% |
-| Teacher-forced decode | 158.28 | 158.22 | −0.04% |
-| 846-token HTTP prefill | 4,846.6 | 4,875.8 | +0.60% |
-| 846-token HTTP decode | 351.65 | 344.52 | −2.03% |
-| 3,312-token HTTP prefill | 7,811.5 | 7,844.9 | +0.43% |
-| 3,312-token HTTP decode | 317.79 | 319.76 | +0.62% |
-
-The HTTP runs used the previous and new builds, in that order, on
-opposite sides of a restart. They used the same inventory prompts as
-the 512 MiB experiment, with one initial request and six measured
-repeats per length, an empty cache salt, xhigh sampling, MTP and
-160 output tokens. These runs include normal sampling variation and
-GPU cache resizing. The fixed-token test bypasses sampling. Neither
-test establishes a general speedup.
-
-After graph and image use, the packed cache settled at **17,508,000
-slots** in 2,204 MiB across both cards, including tags. The earlier
-2,300 MiB BF16 cache held 9,420,800 slots with host tags. These figures
-measure capacity. Both runs kept the full FP8 table in RAM.
-See `device_lookup_2026_12_29` in the
-[aggregate data](3090-nvlink.json) for individual HTTP results.
-
-### Prefill by prompt length with GPU lookup
-
-The 10,421 tokens/s startup measurement above times a single 1,024-row
-forward pass. To compare with earlier HTTP results, we also ran the
-historical synthetic inputs on the same live GPU-lookup build on
-December 29. Each rate below uses server time to first token. All
-251,904 input tokens went through Tensor Core prefill with BF16 KV,
-zero prefix reuse, zero host row misses and zero request errors.
-
-| Input tokens | Graph widths | Warm tokens/s | Earlier HTTP reference |
-|---:|---|---:|---:|
-| 1,024 | 1 × 1,024 | 10,341 | — |
-| 8,192 | 1 × 8,192 | 11,774 | [11,457](RESEARCH.md#rechecking-the-same-histories-after-arithmetic-changes) |
-| 16,384 | 2 × 8,192 | 11,227 | [11,069](RESEARCH.md#http-throughput-and-validation) |
-
-The 1K and 8K cases used ID `1000 + (7919 * i + 1) % 30001` at
-position `i`. We divided length by median time over five requests
-after one warmup, requesting 64 output tokens. At 16K we used the
-three [prefill fixtures](../tests/prefill.py) with 16 output tokens,
-pooling 49,152 input tokens per round and taking the median of three
-warm rounds. All used temperature 1, top-k 20, top-p 0.95, seed 42,
-EOS ignored and an empty cache salt. Output IDs repeated exactly
-within each fixture. Individual server times in seconds are under
-`prefill_lengths_2026_12_29` in the [aggregate data](3090-nvlink.json).
-
-The historical HTTP runs used different builds, a 512 MiB host cache
-and no GPU row cache. The live run used a fully warmed FP8 table.
-These references give context for each length. The paired 1K startup
-measurement above better isolates the effect of moving lookup to the GPU.
-
-### Single-stream decode and prepared weights
-
-On December 29 we compared two builds on the same NVLink pair, first
-the earlier device-lookup server and then an isolated candidate. Both
-used eight slots, vision, MTP, full-context support, Tensor Core prefill
-and a fully warmed FP8 engram table. The candidate enabled
-[`group_verify`, `shard_draft`, `prepare_prefill` and `pool_only`](SERVING.md#optional-execution-settings).
-It kept the usual shortlist copy. No sampling or precision changes.
-
-| Prompt tokens | Earlier decode | Candidate decode | Change | Earlier prefill | Candidate prefill |
-|---:|---:|---:|---:|---:|---:|
-| 1,024 | 330.04 | 345.17 | +4.58% | 10,008 | 10,085 |
-| 8,192 | 303.20 | 324.01 | +6.86% | 11,519 | 11,771 |
-| 16,384 | 283.76 | 287.20 | +1.21% | 11,363 | 11,459 |
-
-Rates are medians in tokens/s for the [inventory workload](RELEASE_CHECKS.md#single-stream-execution-check).
-At each length one warmup preceded six seeds, 42 through 47. Each
-request generated 192 tokens using xhigh and the default thinking
-sampler. Prefix lookup was bypassed. Decode excludes the first token.
-Prefill uses server time to first token. All 21 pairs including warmups
-matched the complete response message digest, proposal counts, accepted
-counts and round counts. The candidate decoded faster on 6/6, 6/6 and
-4/6 measured pairs respectively. Median within-pair gains were 4.63%,
-3.71% and 1.88%. Changes in the table compare medians across seeds.
-The launches were sequential and the sample is small, particularly
-for the 16K result.
-
-The candidate used 186 MiB per GPU for 2,955,072 packed hot rows in
-total. The earlier build had 17,508,000 slots. Prepared weights used
-484 MiB per card from the same pool. Removing the extra allocation
-released 864 MiB on the second GPU relative to the original profile.
-Free memory during the candidate run measured 467 and 1,360 MiB.
-The RAM table remained resident. A separate repeat reused 921 of 922
-prompt tokens. A two-color image and a typed client tool call passed.
-
-#### Isolating speculative work
-
-The [fixed-history run](../tests/decode_profile.cpp) uses the same
-candidate executable with different execution settings, a 512 MiB
-host row cache and no GPU rows. Each timed round launches four
-draft proposals and one five-position verification. All successors
-are fixed. Results are mean milliseconds per round over 32 rounds
-after ten settling rounds. Lower is faster.
-
-| Variant | 1K | 8K | 16K |
-|---|---:|---:|---:|
-| Warm control | 13.315 | 14.118 | 14.012 |
-| Group repeated experts | 12.867 | 13.472 | 13.561 |
-| Shard draft embeddings | 13.280 | 13.897 | 13.989 |
-| Direct mapped shortlists | 14.196 | 14.758 | 14.857 |
-| Prepare prefill weights | 13.380 | 14.009 | 14.257 |
-| All four options | 13.699 | 14.316 | 14.442 |
-| Restored control | 13.470 | 14.079 | 14.146 |
-
-Relative to the mean of the two warm controls at each length, the
-median reduction across lengths was 3.92% for grouped experts and
-0.84% for sharded embeddings. Direct host writes increased latency
-by 5.52%. The full combination regressed by 2.29%. This motivated
-keeping direct writes off. The isolated prefill option changes prefill
-work only. The HTTP test measures the combined serving configuration.
-
-An instrumented pass measured about 2.29 ms per round in the rank-zero
-vocabulary projections at all three lengths. The difference between
-the synchronous host calls and the CUDA event intervals was 71–83 µs
-per round, including input preparation and launch overhead. These
-measurements exclude host sampling. We kept the synchronization before
-each sampling decision.
-
-Each variant and the restored control matched the cold reference on
-100 complete 248,320-score FP32 vectors and 96 shortlists, byte for
-byte. This includes both KV layouts and all four draft depths.
-Startup also compared 45 full vectors across the automatic and mapped
-lookup paths. These fixtures test equivalence to the engine's existing
-arithmetic. They do not establish equivalence to a BF16 checkpoint or
-measure general task accuracy. Individual rates and round timings are
-under `solo_execution_2026_12_29` in the [aggregate data](3090-nvlink.json).
-
-## Earlier concurrency and capacity tests
-
-The following studies used earlier builds. The original December 27
-HTTP records are under `mixed`, `stream` and `million` in the
-[aggregate data](3090-nvlink.json). See `million_comparison` and
-`sparse_retest` for later attention experiments. Older counter names
-remain in the data. Current exports use the `cordite_` prefix.
-
-## Shared context under load
-
-Measured 2026-12-28 on dual RTX 3090s with NVLink. One private HTTP
-server used eight slots, Tensor Core prefill, vision loaded, long KV
-enabled, 26.5 GiB of warmed original BF16 engrams and no GPU row cache.
-Startup took 115.40 seconds. Each client sent a distinct repeated token
-ID, disabled prompt reuse and requested 32 greedy tokens with EOS
-ignored. Times run from concurrent submission through the last response
-and exclude startup. Repeated IDs hit the engram cache readily. This is
-a capacity test. Natural documents have different cache hit rates.
-
-| Input per request | Aggregate input | Wall time | Pauses | GPU moves | Replayed tokens |
-|---:|---:|---:|---:|---:|---:|
-| 100,000 | 800,000 | 93.85 s | 0 | 0 | 8,192 |
-| 131,068 | 1,048,544 | 142.31 s | 1 | 6 | 139,264 |
-
-All eight were active together in E5M2. Each returned 32 output IDs.
-The first 8,192 tokens of repeated work came from the initial tier
-switch. In the second case four outputs per stream filled all 1,048,576
-positions. Seven streams finished, then the paused one reconstructed
-131,072 positions and produced its remaining 28 outputs. Both trials
-returned to BF16 at idle. In separate admission checks, eight 150K
-prompts produced six running and two waiting. Those jobs were cancelled
-before completion.
-
-The guarded test scope peaked at 28,406 MiB of sampled anonymous,
-kernel and shared memory combined. File pages also count toward
-the limits. The 28 GiB soft threshold triggered reclaim. There were
-zero hard-limit events, OOMs or OOM kills with a 29 GiB hard cap
-and swap disabled. Minimum sampled free VRAM was 471 and 1,364 MiB.
-Peak sampled temperatures were 63 and 79 °C. These observations
-do not guarantee headroom for every mix of uploads and long outputs.
-
-[Reproduce the workloads](RELEASE_CHECKS.md#scheduler-pressure-tests)
-or review [how the scheduler works](ARCHITECTURE.md#queueing-and-reuse).
-
-## Independent decode graphs
-
-The server now handles six or seven ready requests in a single replay.
-Previously these took separate graphs of four plus two or three.
-An eight-row projection now shares each BF16 weight load across four
-tokens. Independent requests also submit CPU engram misses together,
-including duplicate rows, while keeping separate token histories.
-
-This paired comparison used the saved executable and the new build
-in that order on the same two RTX 3090s. Rates are **aggregate tokens/s**.
-The common rate pools simultaneous decode time. Wall rate is the
-median of three bursts from first send through the final response,
-including prompt processing. Both runs used 512 MiB of host rows,
-no startup fill, no GPU row cache, vision and the full long KV
-allocation. This smaller cache is a test setting.
-
-| Clients | Common before | Common after | Change | Wall before | Wall after |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 231.1 | 241.5 | +4.5% | 221.2 | 232.4 |
-| 6 | 359.7 | 525.0 | +46.0% | 335.6 | 481.3 |
-| 7 | 409.1 | 552.0 | +34.9% | 383.8 | 503.9 |
-| 8 | 557.0 | 596.3 | +7.1% | 510.0 | 543.7 |
-
-The [decode_widths workload](RELEASE_CHECKS.md#independent-decode-widths)
-uses 256 tokens per client with fixed seeds and alternating writing
-and code prompts. All 21 concurrent 96-token controls in each build
-matched isolated generation. Both builds produced the same isolated
-control IDs. Separate launches can differ in file cache residency and
-temperature. With just three trials and unchanged solo scheduling,
-treat the single-stream delta as a regression check. In the
-eight-client test, the p95 gap between stream
-updates fell from 16.06 to 14.06 ms. The worst gap rose from 82.35
-to 87.73 ms. Minimum sampled free VRAM fell by 24 MiB per card to
-533 and 1,426 MiB in the new run. Other workloads may need more memory.
-
-A third launch ran the packaged test on the same updated executable
-after the 24 GiB stress run. It matched all 21 controls again but
-returned 167, 422, 493 and 513 common tokens/s at 1, 6, 7 and 8 clients.
-Wall rates were 174, 390, 495 and 480 tokens/s. This run took 98 s to
-start compared with 16 and 10 s for the paired comparison. A CPU
-build overlapped startup on the third launch. File cache contents and
-background activity were uncontrolled. The variation across launches
-exceeded the paired eight-way gain. These measurements do not
-establish a reliable 7% improvement on every launch.
-
-See the [kernel and MTP experiments](RESEARCH.md#target-batching-and-eight-lane-speculative-verification--2026-12-27)
-and the `decode_tuning` entries in the [aggregate data](3090-nvlink.json).
-The five-width sweep below predates the new graphs.
-
-## Concurrency on two RTX 3090s with NVLink
-
-For the current compressed BF16 configuration see [one through eight
-clients](#when-does-mtp-switch-off). This earlier test also checked
-what happens when ten clients compete for eight slots.
-
-The earlier native server ran with eight slots, vision, MTP, Tensor Core
-prefill and the full long KV allocation. The host cache held 24 GiB
-of original BF16 row payload. We filled it at startup and left the
-GPU row cache off for host lookahead. Startup including model load
-took 107.61 seconds. The harness used authenticated loopback HTTP
-and recorded timing and counters only.
-
-Each width ran four times, alternating the sweep direction. The 100
-streams generated 25,600 tokens. They mixed code and writing with fresh
-KV, 256 generated tokens each, normal speculative rejection, fixed seeds
-and forced lengths. All clients in a burst start together. The aggregate
-column measures wall time through the last completion. The per-client
-column uses the median of individual rates. Both include prefill.
-TTFT is observed time to first token. The final column is the p95
-interval between stream updates with new tokens.
-
-| Clients | Aggregate tokens/s | Per client tokens/s | Median TTFT | p95 TTFT | p95 gap |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 235.4 | 235.4 | 66 ms | 75 ms | 13.35 ms |
-| 2 | 222.6 | 122.5 | 116 ms | 181 ms | 20.05 ms |
-| 4 | 373.0 | 94.6 | 262 ms | 353 ms | 10.45 ms |
-| 8 | 495.8 | 62.5 | 479 ms | 560 ms | 16.15 ms |
-| 10 | 344.1 | 57.6 | 540 ms | 4,419 ms | 16.16 ms |
-
-Two concurrent jobs can take turns verifying drafts. At wider batch
-sizes the scheduler can share a target-only decode pass. Eight yielded
-the highest aggregate throughput on this mix. Ten arrivals left two
-clients waiting for a slot. The slowest ten-way caller averaged 33.1
-tokens/s. Prompt mix, acceptance and output lengths matter. The sweep
-does not isolate a causal effect of MTP depth. With only four single
-requests and eight two-way requests the corresponding p95s are maxima.
+| WikiText | 7.3168 | 7.2987 | 0.07169 | 0.07237 |
+| C4 | 12.1736 | 12.1944 | 0.04737 | 0.04817 |
+| Python | 1.8950 | 1.9032 | 0.10370 | 0.10763 |
+| Tool calls | 1.0591 | 1.0607 | 0.00509 | 0.00543 |
+| GSM8K | 2.4447 | 2.4472 | 0.03568 | 0.03645 |
+| Pooled | 3.3736 | 3.3778 | 0.05270 | 0.05401 |
+
+FP8 changed pooled forward KL by **+0.00131 [+0.00070, +0.00192]** nats per prediction
+and PPL by **+0.00412 [-0.00109, +0.00932]**. The top token differed from the original
+model at 6,586 positions with BF16 engrams and
+6,641 with FP8. The BF16 table better preserved the reference
+distribution on this sample. Neither setting reproduced the full model.
+The BF16 engram control matched all eight saved per-position statistics
+from the distribution benchmark across all 102,400 positions. That checks
+the recorded metrics, without establishing bitwise equality of logits.
+
+### Sampled agent runs by engram format
+
+The two full xhigh BFCL runs used the same grading protocol, four
+workers and 8,192 tokens per reply. The BF16 run and the
+FP8 run also differed in build, cache settings and sampling draws.
+A paired comparison by case cannot attribute the difference to engram
+precision alone.
+
+| Category | BF16 / 200 | FP8 / 200 | BF16 matched / 50 | FP8 matched / 50 |
+|---|---:|---:|---:|---:|
+| Base | 108 | 111 | 24 | 27 |
+| Missing function | 53 | 49 | 17 | 13 |
+| Missing parameter | 80 | 71 | 23 | 17 |
+| Long context | 97 | 91 | 30 | 22 |
+| **Total** | **338/800** | **322/800** | **94/200** | **79/200** |
+
+Both runs passed 248 of the same episodes. BF16 alone passed 90 and
+FP8 alone passed 74. The difference was **−2.00 percentage points**
+[−5.25, +1.125] over 800 cases. On the matched 200 it was −7.5 points
+[−14.0, −1.5]. These intervals capture resampling of cases within
+categories. Repeating generation could add more variation. llama.cpp
+and Strata results come from the matched subset.
+
+The FP8 run made 11,296 requests with 130,769,185 input tokens and
+4,825,226 output tokens. It recorded 472 grader failures, six turn-count
+mismatches and zero request errors. Of 36 episodes containing at least
+one of 47 length stops, one passed. We retained 200, 580 and 20 unique
+episodes across three sessions, replaying two interrupted batches in
+full. We omit combined timing. See the [reproduction notes](RELEASE_CHECKS.md#paired-engram-checks).
+
+## Live accuracy checks
+
+### FP8 with full drafts
+
+The tuned FP8 server handled serial checks.
+Each request used xhigh, the normal sampling defaults and a fixed seed.
+The client waited for empty queues before sending each generation.
+No overlapping client admissions were detected during the measured
+requests. This run does not establish latency under concurrent traffic.
+The [replay procedure](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
+uses the published digests of the synthetic responses.
+
+| Check | Result | What was verified |
+|---|---:|---|
+| Pre-change response replay | 9/9 | Message digests, input and output lengths and all three MTP counters at 1K, 8K and 16K |
+| Vision | 6/6 | Left and right colors in both orders, PNG, JPEG and WebP |
+| Client function streams | 9/9 | 16 calls including parallel URLs, typed arguments and progress labels |
+| Mock tool follow-ups | 2/2 | Answers used the supplied result. No live search or URL fetching |
+| Prefix reuse | 921/922 tokens | The two responses matched |
+| Retrieval | 9/9 | One code at each of 10%, 50% and 90% of the filler at 8,202, 16,396 and 32,767 tokens |
+
+We also ran two **small diagnostic samples**. The first ARC run
+scored 51 exact answers. Inspection of benchmark-only responses
+revealed that the model sometimes wrapped a single letter in Markdown
+bold. The repeat below reports both rules. The second score includes
+the first. Both reject extra explanations, ambiguous answers and
+incomplete replies.
+
+| Sample | Correct bare answer | Correct allowing bold | Wrong letter or number | Other output |
+|---|---:|---:|---:|---:|
+| ARC-Challenge, first 100 | 51 | 88 | 3 | 9 |
+| GSM8K, first 25 | 18 | 22 | 0 | 3 |
+
+These are generated answers with caps of 1,536 and 2,048 tokens
+respectively. They cannot substitute for full-split scores or a
+logit comparison. See the [live procedure](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
+and `live_accuracy_2026_12_29` in the [aggregate file](3090-nvlink.json).
+
+### Lossless BF16 with full drafts
+
+These checks use full drafts. For adaptive coverage see the
+[fixed-draw and target-score checks](RESEARCH.md#integrated-checks).
+
+We repeated the [live checks](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
+with the combined QAT checkpoint, CPU compression, 32 GiB of RAM and
+two RTX 3090s with NVLink. The xhigh requests used fixed seeds and
+client-defined functions without strict decoding. No external tools ran.
+
+| Check | Result | Observation |
+|---|---:|---|
+| Raw generation vs streamed Chat Completions | 7/7 | Reasoning text, reasoning token count and answer agreed on synthetic follow-ups with tools enabled |
+| Client function streams | 6/9 | Three requests produced invalid progress labels |
+| Mock tool follow-ups | 1/2 | The search case failed before the client could supply its mock result |
+| Vision and retrieval | 6/6 and 9/9 | Same formats and positions as above |
+| Prefix reuse | 921/922 tokens | Responses matched |
+| Replay against uncompressed BF16 engrams | 27/27 | Normalized message digests, token counts and MTP counters matched. In 24 cases the 192-token cap cut off reasoning before an answer |
+
+On raw replay, all four failing requests began the `__labels__` value
+with `[` where the schema required an object. The search follow-up
+also lacked the closing `>` on the opening parameter tag. These errors
+were visible before Chat parsing. The FP8 run passed these
+fixtures, but the build and engram precision both changed. This
+comparison cannot isolate the cause.
+
+We separately checked one greedy next token at the first scored position
+of the first 80 examples per domain in the five-domain perplexity set.
+All 400 correct/incorrect decisions matched the offline Cordite BF16
+engram run. Two incorrect predictions can select different tokens.
+Cordite matched the target 190 times and the saved full BF16 Transformers
+reference matched 188 times, with 34 different decisions. On 20 other
+histories selected for known disagreements with Transformers, the live
+server repeated the offline Cordite token in every case. These checks
+cannot establish numerical parity or estimate a general disagreement rate.
+
+## Prefill and accuracy
+
+| Workload | Native Tensor Core | Native scalar | SGLang | Original BF16 |
+|---|---:|---:|---:|---:|
+| Warm varied 16K prefill, tokens/s | 11,069 | 712 | 8,597 | — |
+| MMLU-Pro subset, correct / 200 | 126 | 122 | 125 | 115 |
+| Seven-object logical deduction, correct / 100 | 63 | 62 | 64 | 60 |
+| Mean conditional choice NLL, lower is better | 2.013 | 2.067 | 1.931 | 2.322 |
+| Known continuation NLL, 512 positions | 1.31844 | 1.32117 | 1.31820 | — |
+
+The speed row uses 512 MiB of host rows on the fast server. Its first
+pooled pass ran at 1,281 tokens/s. No KV prefix hits were allowed.
+The SGLang test used a different timing field and 18 GiB of host rows.
+The accuracy rows use the same tokenized questions, thinking off, and
+letter ranking. The two 189/300 scores hide 33 different answers.
+These are custom regression subsets. They do not establish generated
+code quality or application-level equivalence. See [the paired
+measurements](RESEARCH.md#paired-quality-results).
 
 ## Eight streams compared with SGLang
 
-These are historical matched runs. The [December 31 eight-client
-results](#eight-clients-on-the-live-bf16-service) used the newer
-compressed BF16 configuration. We did not rerun SGLang in that session.
+This comparison uses a partial host cache. The [compressed BF16
+results](#eight-clients-on-the-live-bf16-service) have no matched SGLang
+control.
 
 See the [eight-way GPU profile](DECODE_PROFILE.md) for the matched HTTP runs,
 per-kernel timings and the cost of verifying 24 rows with MTP=2.
 
-On two RTX 3090s with NVLink, the native server fell behind the previous
+On two RTX 3090s with NVLink, the native server fell behind the matched
 SGLang deployment during simultaneous decode. Matching the timing window
 did not close the gap. All rates below are **aggregate tokens/s** across
 eight streams. Each cell shows **simultaneous decode / end-to-end**.
@@ -1638,7 +2005,6 @@ eight streams. Each cell shows **simultaneous decode / end-to-end**.
 |---|---:|---:|---:|
 | SGLang, FP8 engrams and FP8 KV | 919.6 / 837.7 | 1,043.6 / 866.2 | 1,226.9 / 1,090.3 |
 | SGLang, BF16 engrams and short BF16 KV | 666.7 / 621.8 | 821.7 / 709.4 | 1,045.4 / 974.2 |
-| Earlier native, BF16 engrams and short BF16 KV | 459.3 / 438.2 | 464.2 / 440.2 | 461.1 / 435.3 |
 | Native before grouping, BF16 engrams and short BF16 KV | 594.1 / 560.0 | 591.4 / 555.5 | 564.8 / 527.6 |
 | Native grouped, BF16 engrams and short BF16 KV | **592.9 / 559.1** | **619.4 / 580.1** | **630.6 / 585.1** |
 
@@ -1648,12 +2014,12 @@ rows off, vision, long KV and eight slots. All eight lanes ran, with
 zero scheduler errors or hard memory-limit events. Each launch measured 27,648
 output tokens. The 16 prompt strings were each primed with 96 generated
 tokens. Each timed burst then used a fresh salt per request, the same
-384-token budget and sampling settings as the earlier runs, and no fixed
+384-token budget and sampling settings across runs, and no fixed
 seed. Three bursts were pooled for each group. Code reached 78.8
 tokens/s per stream during common decode.
 
 Grouping changed the measured common rates by −0.2% for writing, +4.7%
-for mixed and +11.6% for code versus the preceding native launch. The
+for mixed and +11.6% for code versus the ungrouped control. The
 three code bursts measured 633, 632 and 627 tokens/s, compared with 591,
 565 and 540 before grouping. These differences include storage state,
 output sampling and temperature. The smaller [512 MiB comparison](DECODE_PROFILE.md#serving-results-and-profile)
@@ -1667,22 +2033,22 @@ events. The minimum sampled free VRAM was 533 and 1,426 MiB. See
 `decode_tuning.grouped_512_mib` in the [aggregate data](3090-nvlink.json)
 for per-burst measurements.
 
-The SGLang rows are historical measurements on the same GPU pair.
+The SGLang rows were measured on the same GPU pair.
 The FP8 run used a pinned table. The closer BF16 comparison used 16 GiB
 of CPU rows and a 256K BF16 KV budget backed by FP8. SGLang used a
 different warmup sequence. Storage cache state, sampling and build
 differences limit attribution. These were separate launches.
 
 SGLang kept two speculative steps at eight requests. The native
-scheduler performs a target-only pass for a batch of eight. A previous
+scheduler performs a target-only pass for a batch of eight. A separate
 SGLang comparison with pinned FP8 rows measured 777.2 code tokens/s
 with speculation disabled at startup and 1,205.9 with the concurrent
 two-step policy. We tested both one- and two-step
-batched verification in a [private prototype](RESEARCH.md#target-batching-and-eight-lane-speculative-verification--2026-12-27).
+batched verification in a [private prototype](DECODE_PROFILE.md#serving-results-and-profile).
 The small change in code wall rate did not justify the writing slowdown.
 
 The standalone [eight_stream test](RELEASE_CHECKS.md#eight-stream-comparison-with-sglang)
-uses the same workload and timing rules. An earlier launch with a
+uses the same workload and timing rules. A separate launch with a
 512 MiB host row cache and no startup fill measured 474.0 writing,
 504.0 mixed and 530.8 code tokens/s during simultaneous decode.
 The two runs had different storage and temperature histories and
@@ -1691,436 +2057,9 @@ sampled different continuations. See `eight_stream` in the
 `compare` run used the original client and `verify` used the standalone
 runner. Both exercised the native server.
 
-## Interactive stalls
-
-During three 384-token writing streams we submitted a fresh 16,384-token
-prompt after the first 16 generated tokens. The 16K request used warm
-engram rows and no reusable prefix. The control prefill took 4.626 s on
-first use and reached 10,610 tokens/s on warm replay.
-
-| Trial | Largest gap alone | Largest gap with prefill | Writing time alone | Writing time with prefill |
-|---:|---:|---:|---:|---:|
-| 1 | 18.9 ms | 794.6 ms | 2.145 s | 3.656 s |
-| 2 | 18.3 ms | 794.9 ms | 2.084 s | 3.804 s |
-| 3 | 16.8 ms | 794.3 ms | 2.057 s | 3.708 s |
-
-The scheduler can advance decoders between prefill chunks. An 8,192-row
-graph can delay an active stream by about 0.8 seconds on this machine.
-A cold fetch or several prefilling slots could delay it further.
-For interactive use avoid scheduling bulk ingestion during latency-sensitive
-conversations. A slot limit alone does not guarantee a bound on pauses.
-
-## Correctness under load
-
-The updated build ran another 18 bursts after the warmed eight-stream
-timing. All **11,904 checked tokens** matched the isolated controls
-with speculative rejection off. The 132 jobs included four visual
-requests and four cancellations. The server reused 6,088 prefix tokens.
-The scheduler reported zero errors and zero active jobs. Over the
-entire launch, five-second samples showed at least 505 and 1,398 MiB
-free on the two cards, peak temperatures of 62 and 75 °C and up to
-25,790 MiB of anonymous memory for the guarded scope. The 28 GiB
-soft threshold triggered reclaim. The 29 GiB hard limit, OOM and
-OOM-kill counters stayed at zero. This short run cannot exclude
-transient spikes or establish long-term stability.
-
-### Earlier stress and client checks
-
-The 77.09-second stress test completed 32 bursts containing 232 jobs.
-The scheduler reached a real batch width of eight, processed seven visual
-requests and cancelled six in-flight streams. All **21,024 checked text
-tokens** matched isolated outputs, including seeded cases with penalties
-and wider top-k. This comparison disables speculative rejection to keep
-the random draws aligned. The server restored 8,416 prefix tokens, with
-zero cross-salt hits in the isolation tests. The scheduler reported zero
-errors and zero remaining active jobs. This is a short stress test.
-It does not establish multi-day reliability.
-
-OpenAI SDK 2.8.0 and Anthropic SDK 2.23.0 passed streamed and non-streamed
-text checks, synthetic function arguments and tool-result replay.
-JPEG, PNG and WebP left/right color checks passed. No real search or
-tool execution occurred. Specific UI integrations were not exercised.
-
-The server's sampled RSS went from 26,055 to 26,085 MiB across stress
-bursts. The guarded scope including the test client peaked at 25,935
-MiB of sampled anonymous memory. Sampled GPU free memory fell to 507
-and 1,400 MiB. Peak observed GPU temperatures were 64 and 75 °C.
-The 28 GiB soft threshold triggered reclaim. The 29 GiB hard limit and
-OOM counters stayed at zero. Five-second sampling can miss spikes.
-
-~~~sh
-# Reserved idle window only.
-scripts/guarded.sh python3 -u tests/release.py scaling interference stress clients \
-    --seconds 75 --cache-mib 24576 --warm --hot-mib 0
-~~~
-
-## Automatic prefix reuse
-
-These follow-up measurements use Tensor Core prefill, eight slots,
-vision, MTP, long KV enabled, 512 MiB of CPU rows and no GPU row
-cache. Tests used authenticated loopback requests with synthetic token
-IDs. **Server TTFT** includes prefix matching, state restore, any draft
-repair, prefill of remaining tokens and first-token sampling. It excludes
-the client's request encoding and transport.
-
-The first table uses the same `prefix_timing` workload as the earlier
-24 GiB profile below. Each cell is a single observation. Both tests
-disabled speculative rejection and compared 32 generated tokens against
-two fresh controls. The initial prompt had 16,384 tokens.
-
-| Follow-up request | Previous TTFT | New TTFT | Tokens reused now | New fresh TTFT |
-|---|---:|---:|---:|---:|
-| Exact repeat | 773.36 ms | 1.95 ms | 16,384 | 1,523.98 ms |
-| Append one token | 790.40 ms | 15.15 ms | 16,384 | 1,543.62 ms |
-| Replace token at offset 12,000 | 794.40 ms | 795.81 ms | 8,192 | 1,539.91 ms |
-
-A separate series used ordinary speculative rejection, 32 sampled tokens
-and no client salt. Five timed repeats per length gave these medians.
-
-| Prompt length | Tokens reused | Server TTFT |
-|---:|---:|---:|
-| 16,383 | 16,382 | 7.58 ms |
-| 16,384 | 16,384 | 1.87 ms |
-| 16,385 | 16,384 | 7.62 ms |
-| 16,400 | 16,399 | 7.81 ms |
-| 16,512 | 16,512 | 1.85 ms |
-
-For a continuation 16 tokens beyond a 16,384-token base, grouping
-the small scalar remainder cut one timing from 65.96 to 39.96 ms.
-Exact repeats can now run the output head on saved hidden states.
-On an append the draft index and KV for the final group need repair.
-A late edit still needs the preceding compatible checkpoint and a full
-replay of the affected suffix. Tier switches and eviction can erase
-all previous work.
-
-The regression cases checked 2,944 generated tokens on 12 prompt
-lengths and four series of extensions and edits. The 12 fresh
-controls also matched the previous binary's seeded outputs. A separate
-GPU test compared 64 full-vocabulary FP32 vectors bit-for-bit, covering
-target and draft outputs in both KV layouts. These checks do not
-guarantee identical scores for every input or deployment.
-
-### Cost on a fresh prefix
-
-On the final build, six alternating pairs measured **10,747.5 tokens/s
-bypassing reuse** and **10,725 saving a new prefix** at the median.
-The observed 0.21% difference was smaller than the spread of the
-samples. Seven exact automatic repeats in this one-token greedy test
-took 1.55 ms at the server and **5.95 ms client wall time** at the
-median including serialization of 16,384 input IDs and loopback HTTP.
-See [the procedure](RELEASE_CHECKS.md#terminal-checkpoint-verification)
-and [individual measurements](3090-nvlink.json) under `prefix_tests`.
-
-In separate launches on the same first 16K fixture, five fresh-prefix
-runs measured 11,304 tokens/s on the previous binary and 10,928 on
-the final binary with saving enabled. This 3.3% difference includes
-run-to-run variation. Rates declined over the course of the final
-trial. The alternating test isolates saving on the current executable.
-It cannot rule out a change to baseline performance between builds.
-
-The final 31.45-second stress check included 106 requests, three
-cancellations and three image requests. The scheduler reached batch
-width eight. All 9,600 checked tokens matched isolated controls with
-speculative rejection off. The scheduler reported zero errors. The
-full validation run recorded at least 465 and 1,358 MiB of sampled
-free GPU memory with no hard-limit or OOM events.
-
-## First visible answer and prefix reuse
-
-On a second 24 GiB run the warmed server took 152.06 seconds to
-start. The first test used four tiny factual or arithmetic questions
-per effort, greedy sampling, streamed Chat and a 2,048-token budget.
-These are medians. First token uses the server clock. First answer
-measures client time until the first non-whitespace content.
-
-| Reasoning | First token | First answer | Generated tokens |
-|---|---:|---:|---:|
-| Off | 75.5 ms | 76.4 ms | 2.5 |
-| Low | 66.3 ms | 117.6 ms | 12.5 |
-| High | 67.9 ms | 155.9 ms | 25.5 |
-| Extra high | 73.9 ms | 161.7 ms | 27 |
-
-All 16 answered correctly with zero truncations or visible think tags.
-All 12 reasoning-enabled requests emitted a separate reasoning delta.
-Long agent histories and reasoning-heavy prompts can behave differently.
-
-### Historical checkpoint behavior
-
-Before terminal replay we warmed a 16,384-token synthetic prefix and requested 32
-seeded tokens per case. Each row is one timing pair. The server
-restored one full 8,192-token checkpoint on each same-salt request.
-For each case the generated IDs matched both fresh controls. The
-test disabled speculative rejection to compare the same random draws.
-
-| Request | Restored tokens | First token with reuse | Fresh salt |
-|---|---:|---:|---:|
-| Identical | 8,192 | 773 ms | 1,498 ms |
-| Append one token | 8,192 | 790 ms | 1,527 ms |
-| Replace token at offset 12,000 | 8,192 | 794 ms | 1,537 ms |
-
-This earlier build required a nonempty salt. See the
-[current settings](SERVING.md#automatic-prefix-caching) for automatic
-reuse on trusted deployments.
-
-### Exact repeats around the 16K boundary
-
-A separate loopback probe used a 512 MiB host cache without startup
-fill, GPU rows off, the same synthetic IDs as `prefix_timing` extended
-to the desired length, greedy sampling and one output token. We primed
-with 16,385 tokens in a separate namespace. Each length started with
-its own fresh salt, then one untimed repeat and five timed repeats
-of **that same length** with that salt. All repeated IDs matched the
-corresponding fresh output. Times below are medians in milliseconds.
-Client time includes serializing the input IDs and reading the reply.
-
-| Prompt | Reused | Recomputed | Server TTFT | Client wall |
-|---:|---:|---:|---:|---:|
-| 16,383 | 16,352 | 31 | 82.15 | 86.82 |
-| 16,384 | 8,192 | 8,192 | 753.95 | 758.90 |
-| 16,385 | 16,384 | 1 | 7.29 | 11.89 |
-| 16,400 | 16,384 | 16 | 63.45 | 68.15 |
-| 16,512 | 16,384 | 128 | 34.17 | 38.63 |
-
-This older implementation skipped the last graph when saving
-recurrent checkpoints. At exactly 16,384, that leaves only the midpoint. At
-16,385, both wide graphs are interior. Small tails below 64 tokens
-use a different execution path, so fewer remaining tokens can still
-take longer. TTFT includes restoration and generation of the first
-token. This probe does not isolate the device copy. Appending to
-an earlier 16,384-token prompt cannot retroactively create its missing
-checkpoint.
-
-## Sustained single-stream decode
-
-### Adaptive drafts on warm BF16
-
-On December 31 the [warm BF16 server](#live-bf16-throughput) ran the
-[original sustained workload](RELEASE_CHECKS.md#sustained-decode-with-adaptive-drafts)
-after the concurrency sweep. Each of three passes used eight writing
-and eight programming prompts, one at a time. This produced 98,304
-forced tokens across 48 streams, plus a 96-token warmup. Each stream started
-with a fresh salt. We used raw completions at temperature 1, top-p
-0.95 and top-k 20, without a fixed seed. Each rate pools sustained
-decode after the first 128 tokens and any overlapping stream update.
-The gap columns use all updates that increased the token count.
-The server counted 49 completions, 98,351 tokens after the first
-token of each request and no cache hits. See
-`adaptive_sustained_2026_12_31` in the [archive](3090-nvlink.json).
-
-| Pass | Writing tokens/s | Code tokens/s | Median TTFT writing / code | p95 gap writing / code |
-|---|---:|---:|---:|---:|
-| 1 | 229.16 | 348.59 | 45 / 49 ms | 10.25 / 11.35 ms |
-| 2 | 233.36 | 342.62 | 45 / 49 ms | 10.30 / 11.39 ms |
-| 3 | 240.75 | 355.62 | 45 / 49 ms | 10.42 / 11.34 ms |
-| Median rate | **233.36** | **348.59** | | |
-
-All three passes cleared the original targets of 200 tokens/s for writing
-and 300 for code.
-The benchmark forces generation even after a stop token. Use
-[chat completion timing](../README.md#how-long-does-an-answer-take)
-to see how long an answer takes with ordinary stopping.
-
-### Earlier sustained results
-
-The earlier run used the same workload on a different build and
-cache configuration. Changes in sampling, cache and execution paths
-prevent attributing the difference to adaptive coverage alone.
-
-| Pass | Writing tokens/s | Code tokens/s | Median TTFT writing / code | p95 gap writing / code |
-|---|---:|---:|---:|---:|
-| 1 | 194.28 | 292.04 | 71 / 68 ms | 12.84 / 13.99 ms |
-| 2 | 202.79 | 291.64 | 71 / 61 ms | 12.47 / 13.99 ms |
-| 3 | 206.81 | 289.98 | 71 / 61 ms | 12.41 / 14.03 ms |
-| Median rate | **202.79** | **291.64** | | |
-
-The writing median cleared 200 tokens/s. Code missed 300 by 2.8%.
-The combined check returned exit status 2. This is a speed check.
-Forced generation can continue after EOS, and the harness does not
-compile the generated code or judge the stories. Sampled GPU free
-memory stayed at or above 541 and 1,434 MiB, with peaks of 63 and
-78 °C. The scope reached 25,776 MiB of sampled anonymous memory.
-Reclaim occurred at the soft threshold. No hard-limit or OOM events
-were observed.
-
-~~~sh
-scripts/guarded.sh python3 -u tests/release.py chat_timing prefix_timing throughput \
-    --cache-mib 24576 --warm --hot-mib 0
-~~~
-
-## Million-token comparison
-
-Private loopback runs on 2026-12-27 used exactly the same one
-million input IDs and 128 greedy output tokens with EOS ignored.
-SGLang ran first, followed by the native grouped build and later
-the new native selector with split query scoring. All runs used
-the same QAT weights, original BF16 engram rows, 512 MiB of unfilled
-host row capacity, no GPU row cache, eight configured slots, vision,
-MTP and the long E5M2 KV configuration on two 3090s with NVLink.
-The SGLang launcher used adaptive speculation and 1,280-token prefill
-chunks. All reported **zero cached prompt tokens** and retrieved
-the requested first word correctly at offset 499,989.
-
-| One request | SGLang fork | Native before | Native split + exact | Native repeat |
-|---|---:|---:|---:|---:|
-| Time to first token | 153.46 s | 320.47 s | 148.04 s | 151.39 s |
-| Input tokens/s to first token | 6,516 | 3,120 | 6,755 | 6,606 |
-| Decode tokens/s after first token | 257.9 | 113.4 | 159.2 | 158.1 |
-| Time through last token | 153.96 s | 321.59 s | 148.84 s | 152.19 s |
-| Startup excluded from timing | 91.1 s | 23.2 s | 11.4 s | 14.0 s |
-| Sampled scope peak anonymous RAM | 7,162 MiB | 783 MiB | 784 MiB | 787 MiB |
-| Minimum sampled GPU memory free | 524 / 523 MiB | 527 / 1,420 MiB | 527 / 1,420 MiB | 527 / 1,420 MiB |
-| Peak sampled GPU temperature | 63 / 76 °C | 63 / 78 °C | 63 / 76 °C | 64 / 79 °C |
-
-Native reached the first token **169–172 seconds sooner** than before
-and 2.1–5.4 seconds sooner than the SGLang control. Input throughput
-increased 2.12–2.16×. The new server reported 147.87 and 151.24 seconds
-internally. The lead over SGLang is small relative to run variation.
-The [reproduction client](RELEASE_CHECKS.md#matched-million-token-comparison)
-starts its clock just before sending the already serialized body. It
-uses cumulative token counts and stops at the last token-bearing event.
-All streams sent one token in the first event. The remaining 127
-tokens took 0.49, 1.12, 0.80 and 0.80 s respectively. SGLang reported an
-average 4.74 emitted tokens per speculative round. The short, repetitive
-completion is a poor proxy for sustained creative writing or coding.
-
-The fixture uses a single repeated filler token and one lookup among
-distractors. This favors engram reuse. The measurement isolates a
-length where the [short prompt results](#prefill-and-accuracy) no
-longer predict relative performance. We timed two separate launches of
-the new native build and one each of the other builds. No hard memory-limit or OOM events occurred. The preceding
-attempt with 1,048,544 input and 32 output tokens exceeded SGLang's
-budget by five reserved speculative slots. It never entered prefill.
-The separate native full-window measurement below retains those sizes.
-
-### Sparse attention selection
-
-At a million positions, each attention query can consider 250,000
-completed four-token blocks and retain 512. The [previous native selector](../src/tensor/sparse.cuh)
-used stable FP32 radix sorts of 4,096 entries, carrying 512 winners into
-each next tile. The last query needed 70 sorts. The local SGLang fork's
-fast top-512 JIT kernel first builds a histogram of the high byte of
-FP16-converted scores. It stores up to 4,096 candidates from the
-cutoff bucket for refinement with FP32 keys. This is a consequential
-difference when many scores are close together.
-
-An isolated GPU test timed 256 rows of FP32 scores with stride 262,144
-at each length. The same shuffled row was replicated across the batch.
-For 250,000 candidates, let `u` be a permutation of integers from 0 to
-249,999 divided by 250,000. We timed five sets of eight launches after
-four warmups and report median CUDA event times per launch.
-
-| Scores | Previous native | New exact native | SGLang fast top-k | Mean true top-512 members retained by SGLang |
-|---|---:|---:|---:|---:|
-| Exponential tail, −log(1 − u) | 3.80 ms | 1.38 ms | 0.82 ms | 512 |
-| Uniform, u | 3.79 ms | 1.72 ms | 0.91 ms | 127.5 |
-| Constant, all equal | 3.42 ms | 1.45 ms | 0.88 ms | Any 512 are valid |
-
-The first two cases had distinct scores at the cutoff. The respective
-cutoff buckets contained 392 and 31,250 candidates. Native matched the
-reference IDs and ordering in both cases and selected the first 512
-on ties. SGLang does not promise a particular output order. The uniform
-case lost actual winners even after ignoring order. These are synthetic
-kernel inputs. We did not measure the frequency of oversized buckets
-on real prompts or establish that the full-window run dropped a winner.
-
-The [new selector](../src/select.cuh) handles both decode and Tensor Core
-prefill with pool capacities above 20,480. It counts the top 11 bits of
-nonnegative FP32 values and refines the cutoff by 10 bits per pass until
-at most 1,024 candidates remain or every bit has been examined. A large
-exact tie uses a prefix scan to retain the earliest IDs. The final sort
-includes the reverse block ID so that arrival order cannot break ties.
-The isolated kernel matched the reference for all 27 length/distribution
-pairs. The [device tests](../tests/device.cu) cover both workspace layouts
-on both GPUs, including 511 strict winners and a large tie for last place.
-
-### Splitting sparse prefill over NVLink
-
-Each warp now shares a tile of 16 compressed keys across 32 queries,
-up from four. On one GPU, 256 queries at one million positions took
-2.48 ms versus 5.97 ms for scoring alone. At 500K the times were
-1.21 and 2.91 ms. The full FP32 score arrays matched in the sweep.
-These microbenchmarks exclude the selector and communication.
-
-The [prefill graph](../src/tensor/plan.cuh) gives each GPU half the queries.
-Both retain their compressed keys and exchange the 512 ordered IDs per
-sparse query, 2 KiB, before computing attention on local heads. The
-score buffers remain bounded at 256 MiB per rank. The decode graph uses
-the same exact histogram but keeps its own scoring path. A paired
-65,600-token synthetic replay with nonzero KV offset matched all
-248,320 logits at 9 BF16 and 65 E5M2 chunk boundaries byte for byte.
-A second fixture with 32,832 input tokens and 32 forced decode steps
-matched at 38 prefill boundaries and all 64 decode steps across the
-two KV modes. All 176 compared vectors were finite. These checks
-compare native versions on specific inputs. They cannot establish
-parity with a different engine or checkpoint.
-
-### Shorter requests after the sparse changes
-
-We ran the [same HTTP prefill test](../tests/prefill.py) on the two
-binaries in sequence with 512 MiB of initially empty host row cache,
-no hot GPU rows, vision, MTP and BF16 KV. All prompts had fresh prefix
-state except the explicit reuse checks. Rates are tokens per second.
-
-| 16,384 input tokens | Previous | New |
-|---|---:|---:|
-| First pass across three varied inputs | 7,593 | 4,684 |
-| First pass on fresh processes in a second trial | 9,554 | 10,080 |
-| Median of three repeat passes | 10,525 | 10,920 |
-| Writing decode, 384 output tokens | 197.8 | 201.0 |
-| Python decode, 384 output tokens | 257.2 | 260.9 |
-
-Each prefill pass pools three different 16K inputs. The repeat median
-rose 3.8%. The first pass fell 38% in the original pair and rose 5.5%
-in a fresh-process retest. First passes include graph setup and row
-misses. Only the second pair recorded process storage counters. Linux
-charged about 35 and 6 MiB of reads, respectively. The validation
-scope recorded 0.19 and 0.04 seconds of I/O pressure. OS cache contents
-were uncontrolled. The original large drop remains unexplained.
-Both decode rows use the median of three seeded runs. The output digest
-matched across builds. Interleaving, prefix reuse and a short retrieval
-before and after a KV tier change passed. See the [eight-stream retest](DECODE_PROFILE.md#eight-stream-retest-after-sparse-attention-changes)
-for concurrent requests.
-
-## Full-window retrieval
-
-This earlier run measured 347.47 seconds to the first token. The
-[later three-engine study](#what-ran-in-the-same-process) repeated
-the same single-record probe in its warmed process and measured
-162.24 seconds. The builds and process histories differed. Neither
-timing measures the December 31 compressed BF16 profile.
-
-The test sent **1,048,544 fresh input tokens** and reserved 32 for
-output. The combined reservation used the full 1,048,576-token pool.
-A record at zero-based offset 524,261 identified the color of one tree
-among two distractors. The model returned the right first word using
-E5M2 KV. A short direct-answer chat after the tier change also passed.
-This exercises actual prefill through the final chunk.
-
-| Input tokens | Time to first token | Input tokens/s | Restored prompt tokens |
-|---:|---:|---:|---:|
-| 1,048,544 | 347.47 s | 3,018 | 0 |
-
-This was a separate startup with a 512 MiB host cache, no warm fill,
-GPU rows off, vision, MTP and eight configured slots. Readiness took
-43.28 s and is excluded from TTFT. The test used a repeated single
-filler token and one depth. Host row locality is unusually good.
-The result cannot predict retrieval accuracy on diverse documents.
-A nearly full request occupies the shared pool. New requests wait when the remaining positions cannot fit their inputs. Increase client and proxy timeouts
-accordingly.
-
-Peak sampled temperatures were 64 and 79 °C. Minimum sampled free
-VRAM was 539 and 1,432 MiB. No hard memory limit or OOM events
-occurred. CPU builds and tests ran outside the benchmark scope during
-part of this check. The GPUs were exclusive to the server.
-
-~~~sh
-scripts/guarded.sh python3 -u tests/release.py retrieval \
-    --length 1048544 --needle-percent 50 --cache-mib 512 --hot-mib 0
-~~~
-
 ## Three engines on two RTX 3090s
 
-On December 28 we ran Qwen4-35B-A3B on the same pair of 24 GiB cards
+We ran Qwen4-35B-A3B on the same pair of 24 GiB cards
 with NVLink and 32 GiB of host RAM. Each engine had exclusive use of
 both GPUs. Cordite finished both short requests fastest and scored
 highest on our [MMLU-Pro protocol](#complete-mmlu-pro-test-split).
@@ -2178,7 +2117,7 @@ from the prompt prefix cache.
 
 ### What ran in the same process
 
-After the timed December 28 requests, the same eight-slot Cordite server passed
+The same eight-slot Cordite server passed
 SDK text and tool round trips, three client label calls and spatial
 image checks for JPEG, PNG and WebP. It completed 24 streaming tool
 cases with 41 calls and two follow-up checks with tool results. These
@@ -2304,8 +2243,10 @@ We teacher-forced 256 known tokens after 1,024 input tokens from each
 of two sources, repository documentation and CUDA code. Every comparison
 uses all 248,320 vocabulary entries. The input fingerprint was
 `9d39ee1dc63158e3a6333e09c2f45df453e9f484876f9f5204b64f3fd04fb6cc`.
-The two excerpts are local regressions, with no claim of general
-language-model perplexity. See the [distribution test](RELEASE_CHECKS.md#identical-inputs-at-layer-zero).
+The [fixture](../tests/numerical.py) reads files from the working tree.
+Edits to the documentation or code can change these tokens. Compare
+fingerprints before comparing scores. The two excerpts measure local
+regressions and cannot establish general language-model perplexity. See the [distribution test](RELEASE_CHECKS.md#identical-inputs-at-layer-zero).
 
 | Reference → candidate | Reference PPL | Candidate PPL | Mean KL (nats/token) | Greedy changes / 512 |
 |---|---:|---:|---:|---:|
@@ -2371,9 +2312,9 @@ establish parity on long histories, images, reasoning or tools.
 The Cordite row below uses Cyankiwi revision `dce1f6df`. A [separate
 comparison of both QAT revisions](RESEARCH.md#qat-revisions-on-the-extended-sample)
 on the same targets found lower mean KL against BF16 and higher
-perplexity for the December 30 release.
+perplexity for split QAT (`e11e2e06`).
 
-On December 29 we measured **102,400 predictions across 635 histories**
+We measured **102,400 predictions across 635 histories**
 with each of five configurations. The three serving engines had
 similar text weight sizes and different checkpoints. We also ran
 Transformers 5.27.1 with the original BF16 weights and with the
@@ -2394,7 +2335,7 @@ top choice matched the supplied text five more times than BF16's did,
 while the two differed at 6,586 positions. That small net difference
 in hits provides little evidence for an accuracy advantage. On this
 larger sample llama.cpp had the lowest mean divergence, whereas Strata
-had the lowest divergence on the earlier two local excerpts.
+had the lowest divergence on the two local excerpts.
 
 #### Perplexity on the supplied continuations
 
@@ -2536,7 +2477,7 @@ with `xhigh` reasoning. Berkeley's checker evaluates execution responses
 and simulator state across turns. Only Cordite ran the full Multi-Turn
 split. This result excludes the separate web and memory categories.
 
-| Category | Earlier greedy run | Sampled xhigh run | Change in passes |
+| Category | Greedy, guided | Sampled xhigh run | Change in passes |
 |---|---:|---:|---:|
 | Base | 98/200 | 108/200 | +10 |
 | Missing function | 55/200 | 53/200 | −2 |
@@ -2544,15 +2485,14 @@ split. This result excludes the separate web and memory categories.
 | Long context | 83/200 | 97/200 | +14 |
 | **Total** | **307/800 (38.38%)** | **338/800 (42.25%)** | **+31** |
 
-The earlier build used automatic tool guidance, thinking off,
+The greedy configuration used automatic tool guidance, thinking off,
 temperature zero, presence penalty 1.5 and a 768-token cap per reply.
 It took about 1 hour 40 minutes including startup. The grader rejected
 480 episodes, nine had a turn-count mismatch and four returned HTTP 400.
-The new run changed the build, guidance policy, sampling and output
+The xhigh run changed the build, guidance policy, sampling and output
 budget together. These results cannot isolate any one change.
 
-The rebuilt server used the same conditions as the xhigh pilot below.
-We reran all 800 cases from scratch with temperature 1, top-p 0.95,
+The sampled xhigh configuration ran all 800 cases with temperature 1, top-p 0.95,
 top-k 20, min-p 0, presence and frequency penalties 0, repetition
 penalty 1 and no fixed seed. The cap was 8,192 tokens per response,
 including reasoning. No client tool requested strict guidance.
@@ -2567,20 +2507,20 @@ Evaluation took **5h 54m 23s** plus 13 seconds of startup.
   `tool_calls` when a response contains a completed call. Three of the
   28 episodes passed. The counts alone cannot establish which failures
   a larger budget would prevent.
-- Of the four prior HTTP error cases, 196 passed. Cases 11, 38 and
+- Of the four cases with HTTP errors under greedy decoding, 196 passed. Cases 11, 38 and
   144 reached the grader and failed. Case 144 had two length stops.
 
 The [run data](3090-nvlink.json) under `bfcl_full_xhigh_2026_12_29`
 includes the executable hash, settings, category totals and passing
 case IDs. The same 40 cases scored 22/40 in the full run and 17/40
-in the earlier xhigh pilot. Six changed from fail to pass and one
+in the xhigh pilot. Six changed from fail to pass and one
 changed from pass to fail. This illustrates the variation between
 single sampled runs.
 
-#### Sampled pilot on the rebuilt server
+#### Direct and xhigh sampling on 40 episodes
 
 We ran the same [40 BFCL episodes](RELEASE_CHECKS.md#berkeley-multi-turn-tool-use)
-once per mode with the rebuilt Cordite QAT server, four clients,
+once per mode with the Cordite QAT server, four clients,
 eight slots, a 512 MiB host row cache, no mirrored hot rows and no
 startup warmup. BFCL supplied ordinary Chat functions without explicit
 strictness. The server applied no tool masks. We used the
@@ -2595,7 +2535,7 @@ and left the random seed unset. Only the case selection was fixed.
 Both modes passed ten episodes. Xhigh alone passed seven, off alone
 passed six, and both failed seventeen. A one-episode difference in a
 single sampled trial gives little evidence of a general advantage.
-The earlier 800-episode run used different sampling and tool guidance.
+The greedy 800-episode run used different sampling and tool guidance.
 This pilot cannot isolate the effect of the server changes.
 
 | Mode | Requests | Input tokens | Generated tokens | Cap per reply | Length stops | Request errors |
@@ -2703,11 +2643,10 @@ a ranking for the full split.
 
 #### Long-context error diagnosis
 
-The original run retained only the exception class. A rerun of all
-200 long-context episodes with the same binary and settings reproduced
-83 passes, 112 grader failures, one turn-count mismatch and four HTTP
-400s. The IDs below are from the rerun. Request numbers start at one
-within each episode.
+With a 768-token cap, the greedy configuration returned four HTTP
+400s across 200 long-context episodes. Three truncated requests needed
+more output space. The fourth exposed a tool-format problem. Request
+numbers start at one within each episode.
 
 | Long-context case | Request | Error at 768 output tokens | Targeted replay |
 |---|---:|---|---|
@@ -2723,46 +2662,16 @@ Both limits gave the same lengths and outcomes. In case 196 the parser
 received a second tool-call opening token before the current parameter
 closed. The parser rejected the nested call.
 
-#### Case 196 and empty strings
-
-Request 11 needed `resolve_ticket` with an empty `resolution`. Qwen
-represents that string as `<parameter=resolution>\n\n</parameter>`.
-At generated token 41, the old tool guide allowed only a single newline
-(198). This excluded the token for both newlines (271). The nested call
-appeared 16 tokens later. Allowing the second tokenization as the only
-change to the guide reproduced the unguided continuation through the
-closing call. No argument repair was involved.
-
-We replayed the same 10,495 input tokens greedily and independently ran
-the five-turn episode from scratch. All runs used the same prompt
-renderer, tool parser and BFCL checker. The other engines supplied raw
-token predictions. Their native HTTP adapters were outside this test.
-
-| Engine and weights | Frozen request, both arguments exact | Fresh five-turn episode |
-|---|---|---|
-| Cordite QAT, best effort | Yes | Failed |
-| Transformers 5.27.1, original BF16 | Yes | Failed |
-| Transformers 5.27.1, restored QAT | Yes | Untested |
-| llama.cpp, Unsloth UD-Q4_K_XL | Yes | Failed |
-| Strata, Balanced v3 | Yes | Passed |
-
-Cordite's unguided raw replay matched all 51 output tokens from both
-Transformers runs and Strata, including the end token. llama.cpp used
-52 tokens. With the old build's first 56 output tokens forced, both
-Transformers runs, llama.cpp and Strata ranked the nested opening token
-first at position 57. The rebuilt Chat endpoint
-returned the exact call on the fresh request and a replay with 10,494
-cached input tokens. An explicit `strict: false` also passed with a
-slightly different prompt because the tool definition included that field.
-
-When starting from scratch, Cordite, Transformers BF16 and llama.cpp
-skipped the last `get_ticket` lookup. Strata made the lookup and passed.
-This targeted diagnostic leaves the earlier 307/800 score unchanged.
-The later xhigh run above used [opt-in guidance](SERVING.md#tools-and-structured-output).
+An empty string can encode the two newlines between parameter tags
+as a single token. In case 196, a constraint that admitted only
+the single-newline token excluded this valid representation. Allowing
+both tokenizations reproduced the unguided call. Correctly parsing
+the frozen request still did not guarantee success across the complete
+episode. Cordite skipped the final lookup on a fresh run.
 
 #### Client tool streams with opt-in guidance
 
-On the rebuilt server, **19/24 best-effort streams** passed the
+With opt-in guidance, **19/24 best-effort streams** passed the
 [synthetic client checks](RELEASE_CHECKS.md#sdks-tools-and-vision).
 Five URL-fetch cases produced invalid `__labels__` values. Replaying
 the same seeds through raw generation reproduced the offending value
@@ -2776,25 +2685,6 @@ passed. The strict control also changed the schema to require all
 properties, close objects and make the count nullable. The difference
 cannot be attributed to the sampler alone. Both tests used the same
 512 MiB host row cache, no mirrored hot rows and no startup warmup.
-
-## Prefill and accuracy
-
-| Workload | Native Tensor Core | Native scalar | SGLang | Original BF16 |
-|---|---:|---:|---:|---:|
-| Warm varied 16K prefill, tokens/s | 11,069 | 712 | 8,597 | — |
-| MMLU-Pro subset, correct / 200 | 126 | 122 | 125 | 115 |
-| Seven-object logical deduction, correct / 100 | 63 | 62 | 64 | 60 |
-| Mean conditional choice NLL, lower is better | 2.013 | 2.067 | 1.931 | 2.322 |
-| Known continuation NLL, 512 positions | 1.31844 | 1.32117 | 1.31820 | — |
-
-The speed row uses 512 MiB of host rows on the fast server. Its first
-pooled pass ran at 1,281 tokens/s. No KV prefix hits were allowed.
-Historical SGLang used a different timing field and 18 GiB of host rows.
-The accuracy rows use the same tokenized questions, thinking off, and
-letter ranking. The two 189/300 scores hide 33 different answers.
-These are custom regression subsets. They do not establish generated
-code quality or application-level equivalence. See [the paired
-measurements](RESEARCH.md#paired-quality-results).
 
 ## Service readiness
 
@@ -2818,8 +2708,8 @@ system service at boot or route external traffic.
 ## Reproducing a run
 
 For the README throughput results use the [warm BF16 profile](DEPLOYMENT.md#warm-bf16-profile)
-and [live speed checks](RELEASE_CHECKS.md#live-speed-checks). The December 29
-kernel comparison uses the [FP8 configuration](DEPLOYMENT.md#measured-fp8-profile)
+and [live speed checks](RELEASE_CHECKS.md#live-speed-checks). The three-kernel
+FP8 comparison uses the [FP8 configuration](DEPLOYMENT.md#measured-fp8-profile)
 and [isolated context sweep](RELEASE_CHECKS.md#context-and-verification-profiling).
 For the quality table see the [choice tasks](RELEASE_CHECKS.md#complete-choice-tasks),
 [BFCL procedure](RELEASE_CHECKS.md#berkeley-multi-turn-tool-use) and

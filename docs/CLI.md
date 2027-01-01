@@ -145,7 +145,7 @@ history. By default each generation loads the model, processes one prompt and ex
 | --warm | Fill the cache from consecutive checkpoint rows first |
 | --graphs | Target-only CUDA graphs without drafting |
 | --tensor-core | Select fast graph prefill on CUDA peers. Default for serve and graph generation |
-| --scalar-prefill | Use the older 32-row graph path, including its original expert layout |
+| --scalar-prefill | Use scalar prefill with 32-row graphs and the scalar expert layout |
 | --eager | Target-only, one token per step, no CUDA graphs |
 | --mtp | Fixed three-draft graph verification, also the default when count is at least five |
 | --draft-vocab MODE | Set draft coverage to adaptive (default), prompt, 70k, 103k or full. This works independently of draft depth. |
@@ -206,7 +206,7 @@ GPU cache or a partial row policy is selected. Set the top-level
 For a text conversation, pass a JSON array on stdin. The renderer accepts
 system, developer, user and assistant roles. Historical assistant messages
 may include a string reasoning_content. Unknown fields and non-text inputs
-are rejected. The renderer does not support tools or images yet.
+are rejected. Use the [HTTP API](SERVING.md#routes) for tools or images.
 
 ~~~sh
 printf '%s' '[{"role":"user","content":"Give one example of a prime number."}]' |
@@ -225,8 +225,9 @@ Generation inherits [Qwen’s mode-specific sampling values](SERVING.md#sampling
 With `--chat` or `--messages`, the default effort is off. Raw text
 uses the thinking preset without applying a chat template. Each supplied
 flag overrides just that field. Use `--temperature 0 --presence-penalty 0`
-for the previous unpenalized greedy behavior. A nonzero penalty requires
-full logits and can slow decode. Scoring and probes remain unfiltered.
+for unpenalized greedy decoding. Presence alone can use compact GPU
+candidates. Frequency and repetition penalties require full logits
+and can slow decode. Scoring and probes remain unfiltered.
 
 Use encode to convert UTF-8 to whitespace-separated IDs and decode to reverse
 that operation. For example, pipe assistant output IDs into decode --chat

@@ -21,7 +21,7 @@ tokens, pooled decode reached **217.2 tokens/s**. Across eight streams,
 including prompt processing, Cordite delivered **596.1 tokens/s** from
 first send to last token. [See the workloads and timing windows](docs/BENCHMARKS.md#live-bf16-throughput).
 
-[Quick start](#quick-start) · [First request](#first-request) ·
+[Quick start](#quick-start) · [First request](#first-request) · [Features](#what-you-can-do) ·
 [Build](#build) · [Weights](#checkpoints) · [API](docs/SERVING.md) ·
 [Benchmarks](docs/BENCHMARKS.md) · [74 optimizations](docs/PERFORMANCE.md#optimization-catalog)
 
@@ -93,7 +93,27 @@ fetching and automatic prefix sharing start disabled.
 Keep the listener private. Read [security and privacy](SECURITY.md)
 before enabling remote access or sharing cached prefixes.
 
+## What you can do
+
+- [Stream chat and raw completions](docs/SERVING.md#client-examples)
+  through Chat Completions, Responses, Messages, Completions or native
+  `/generate`. Send the full conversation on each turn.
+- [Choose direct answers or reasoning](docs/SERVING.md#sampling-and-controls).
+  Thinking and visible text share one output budget.
+- [Send images](docs/SERVING.md#images), [define client tools or request
+  structured JSON](docs/SERVING.md#tools-and-structured-output). Images and
+  constrained JSON use target-only decode. The [compatibility guide](docs/API_COMPATIBILITY.md)
+  lists accepted, ignored and rejected fields.
+- [Generate a batch or score a sequence](docs/CLI.md#choosing-a-command)
+  from the command line. [Monitor a server](docs/SERVING.md#live-metrics)
+  for queue pressure, cache hits and draft acceptance.
+
 ## How it works
+
+Each GPU owns part of the model. On the peer path, the two cards split
+attention and vocabulary projections, route tokens to the GPU holding
+each expert and exchange results directly. [CUDA graphs](docs/ARCHITECTURE.md#decode)
+replay repeated work across both devices.
 
 Cordite runs the packed INT4/INT5 experts from Cyankiwi's QAT checkpoint.
 The large embedding table, called the **engram table**, can stay on
@@ -104,56 +124,37 @@ for the original BF16 table. Smaller caches keep using disk. On NVLink
 systems, optional GPU caching can serve hot rows directly. The CLI
 and HTTP server run without Python.
 
-The earlier [compression parity test](docs/BENCHMARKS.md#cpu-compression-inference-parity)
-matched all 559 full-vocabulary score vectors bit for bit and reproduced
-all 31 chat responses with the same checkpoint.
+### Which optimizations matter for my workload?
 
-- **Fit a 38.15 GiB table into 26.28 GiB of RAM.** Pack BF16 engrams
-  losslessly and expand just the rows each token needs. A paired
-  [fresh-document test](docs/BENCHMARKS.md#lossless-bf16-cache) measured
-  **28% faster prefill** and **354 ms less time to first token**.
-- **Put both GPUs to work.** Split attention and vocabulary projections,
-  assign experts to their owning GPU and exchange results over NVLink.
-  [CUDA graphs](docs/ARCHITECTURE.md#decode) replay work across both devices.
-- **Share the cost of a weight read.** Group tokens routed to the same
-  expert. [Grouped verification](docs/BENCHMARKS.md#isolating-speculative-work)
-  cut median round time by **3.92%** across three fixed-history lengths.
-- **Apply presence penalties on the GPU.** Eligible direct requests keep
-  the compact candidate path. In a [384-token comparison](docs/RESEARCH.md#integrated-checks),
-  Python rose from **225.7 to 302.6 tokens/s** with full drafts and to
-  **327.0** with adaptive drafts. Writing rose from **152.4 to 186.8**
-  and then **198.1**.
-- **Switch strategy as callers join.** Draft ahead for one or two eligible
-  decoders. With three to eight ready, run one batched target graph.
-  The [width sweep](docs/BENCHMARKS.md#when-does-mtp-switch-off) shows
-  throughput and draft counts for each client count. Four to seven
-  independent rows now share expert reads as eight already did.
-  [Two-client batching and history copying](docs/BENCHMARKS.md#copying-and-two-client-batching)
-  remain opt-in because both slowed some workloads.
-- **Adapt the draft vocabulary per request.** Eligible MTP steps choose
-  among 70K, 103K and full coverage as generation progresses. The target
-  verifies every proposal with its full vocabulary. A [paired sweep](docs/RESEARCH.md#request-local-draft-vocabulary)
-  measured **5.5% faster decode** over full drafts with the same presence
-  optimization. Seeded replies can change under rejection sampling.
-  Use `--draft-vocab full` or [opt out per request](docs/SERVING.md#decode-scheduling).
-- **Reuse a conversation's prefix.** With prefix caching enabled, a
-  [16K repeat test](docs/BENCHMARKS.md#automatic-prefix-reuse) measured
-  **1.87 ms** median server time to first token. The headline runs bypassed reuse.
+| Workload | What Cordite does | Measured benefit | Cost or limit |
+|---|---|---|---|
+| Fresh documents | [Compress all BF16 rows in RAM](docs/BENCHMARKS.md#lossless-bf16-cache) to avoid disk misses | 38.15 GiB fits in 26.28 GiB. Median first token **354 ms sooner** on ~12K inputs | **59.6 s** more startup time. Requires the full cache budget |
+| Repeated conversations | [Restore a compatible prefix](docs/SERVING.md#automatic-prefix-caching) and recompute the output head | [1.87 ms median first token](docs/BENCHMARKS.md#automatic-prefix-reuse) on exact 16K repeats | Opt in with a salt or enable sharing on a trusted server. Entries can be evicted |
+| Direct answers | [Apply presence penalties on the GPU](docs/RESEARCH.md#integrated-checks) so the CPU can sample from a short list | With full drafts, Python rose from **225.7 to 302.6 tok/s** and writing from **152.4 to 186.8** | Other penalties and constraints can require full scores |
+| Single-stream generation | [Adapt the draft vocabulary](docs/RESEARCH.md#request-local-draft-vocabulary) to reduce projection work. Verify against all 248,320 target IDs | **5.5% higher pooled decode** than full drafts across 48 paired runs | Fewer proposals may be accepted. Seeded answers can change. Use `--draft-vocab full` to opt out |
+| Concurrent requests | [Batch three to eight ready decoders](docs/BENCHMARKS.md#when-does-mtp-switch-off) and share expert weights | At six clients, grouping raised [direct decode](docs/BENCHMARKS.md#copying-and-two-client-batching) from **503.1 to 537.0 tok/s** combined | A batched stream gives up MTP for the rest of its reply. Individual callers share throughput |
+| Very long prompts | [Switch the shared KV pool to E5M2](docs/SERVING.md#scheduling-kv-and-prompt-reuse) when BF16 fills up | **4× the shared capacity** with long KV enabled | Lower precision can change answers. Active requests replay and cached prefixes expire |
 
-Explore all [74 optimizations](docs/PERFORMANCE.md#optimization-catalog)
-for the full list, individual comparisons and trade-offs. Measurements
-come from separate experiments and cannot be added together.
+Lossless compression [matched all 559 score vectors and 31 chat replies](docs/BENCHMARKS.md#cpu-compression-inference-parity)
+against raw BF16. Changes to sampling, model weights and KV precision
+have [different effects on outputs](#quality-and-precision).
+
+See the [74 optimizations](docs/PERFORMANCE.md#optimization-catalog)
+for implementation details and the [profile switches](docs/PERFORMANCE.md#profile-switches)
+for automatic and manual settings. The comparisons use different
+workloads and controls. Their gains cannot be added together.
 
 ## How fast?
 
 For the context and answer tests we sent **57 uncached requests**
-to a warm Cordite server on two RTX 3090s with NVLink and 32 GiB of RAM. All 160,003,584 original BF16
-engram rows fit in RAM using lossless compression. Eight slots, vision
+to a warm Cordite server on two RTX 3090s with NVLink and 32 GiB of RAM. All
+160,003,584 original BF16 engram rows fit in RAM using lossless compression. Eight slots, vision
 and long context were enabled. We used adaptive drafts with balanced
 projection. GPU presence penalties and expert grouping were enabled. History
 copying and two-client batching were off. One request ran at a time.
-See the [before and after comparison](docs/BENCHMARKS.md#what-changed-with-the-new-defaults)
-for the same workloads with the earlier defaults.
+The [BF16 profile comparison](docs/BENCHMARKS.md#bf16-decode-profiles)
+uses the same workloads with full drafts, CPU presence penalties and
+grouping disabled at widths four through seven.
 
 ### Peak speeds
 
@@ -202,12 +203,12 @@ or run the generated code.
 | Writing | xhigh | 3/3 | 1,899 | 1,006 | 227.7 | 8.429 |
 | Code | xhigh | 0/3 | 4,096 | 4,096 | 274.5 | 14.996 |
 
-Direct coding went from **233.2 to 349.4 tokens/s** and from 15.578 to
-9.854 seconds per reply. The new response was also 201 tokens shorter.
-Writing with xhigh went from **258.8 down to 227.7 tokens/s**, but
-returned an answer in 8.429 seconds. The earlier run hit the limit at
-15.920 seconds with no visible answer. Each set of three repetitions
-used the same seed, so these results represent one response per case.
+With the [full-draft control](docs/BENCHMARKS.md#bf16-decode-profiles),
+direct coding took 15.578 seconds at 233.2 tokens/s. The adaptive
+profile produced 201 fewer tokens at a higher rate. For xhigh writing,
+the control decoded faster (258.8 tokens/s) but spent the entire
+budget on reasoning. Each set of three repetitions used the same seed,
+so these results represent one response per case.
 
 The [benchmark report](docs/BENCHMARKS.md#live-bf16-throughput) includes
 every timing range, MTP acceptance and the service log cross-check.
@@ -218,7 +219,7 @@ Startup, download and simultaneous users have separate costs.
 ### Sustained single-stream decode
 
 The medians were **233.36 tokens/s for writing** and **348.59 for code**.
-Both cleared the [original targets](PLAN.md#how-to-judge-a-change) of 200 and 300 tokens/s.
+Both cleared the [performance targets](PLAN.md#how-to-judge-a-change) of 200 and 300 tokens/s.
 The [sustained benchmark](docs/BENCHMARKS.md#sustained-single-stream-decode)
 uses 48 native requests across three passes. Each generates 2,048
 tokens, even after EOS. Timing starts after the update containing
@@ -234,7 +235,8 @@ request time. This includes prefill and excludes idle gaps. The native
 streaming test used short prompts and forced 384 tokens per stream.
 [Throughput by client count](docs/BENCHMARKS.md#eight-clients-on-the-live-bf16-service)
 shows how the scheduler switches from speculation to batched decode.
-Pooled simultaneous decode was **5.0% slower** than the earlier run.
+Pooled simultaneous decode was **5.0% slower** than the
+[full-draft control](docs/BENCHMARKS.md#bf16-decode-profiles).
 The timed bursts used just three MTP rounds. The two builds ran in
 separate sessions with no fixed seed for this workload.
 
@@ -253,7 +255,7 @@ separate sessions with no fixed seed for this workload.
   measured partial caches at both RAM budgets.
 
 See the [optimization catalog](docs/PERFORMANCE.md#optimization-catalog),
-[earlier FP8 results](docs/BENCHMARKS.md#context-and-speculative-decode)
+[FP8 kernel comparison](docs/BENCHMARKS.md#context-and-speculative-decode)
 and [live concurrency results](docs/BENCHMARKS.md#eight-clients-on-the-live-bf16-service).
 
 ## What fits
@@ -282,20 +284,22 @@ different random draws when coverage or concurrency changes. Across
 A separate [fixed-draw check](docs/RESEARCH.md#request-local-draft-vocabulary)
 matched all 36 pairs. These checks do not remeasure task accuracy.
 
-With **BF16 engrams**, an earlier build scored **59.18% on 12,032
+The **BF16 engram** evaluation scored **59.18% on 12,032
 MMLU-Pro questions** using two examples, thinking off and answer-letter
 ranking. It scored **60.0% on 250 BBH seven-object deduction questions**.
 The original BF16 model scored 58.29% and 63.6% respectively. In a
 separate xhigh run Cordite passed **338 of 800 BFCL Multi-Turn episodes**
 (42.25%). On 102,400 fixed next-token targets, perplexity was **3.3736**
 and mean KL divergence from Transformers BF16 was **0.05270 nats/token**.
+These quality tests used separate builds from the speed tests.
 The [quality comparison](docs/BENCHMARKS.md#quality-and-agent-results)
 includes llama.cpp, Strata, perplexity, KL divergence and the limits
 of each comparison.
 
-With **bundled FP8 engrams**, the December 29 kernel changes preserved all
-45 [sampled regression responses](docs/BENCHMARKS.md#live-accuracy-checks)
-and their MTP counters. The FP8 runs scored **59.24% on MMLU-Pro**,
+With **bundled FP8 engrams**, enabling the parallel mixer, register
+scan and batched selector preserved all
+45 [sampled regression responses](docs/BENCHMARKS.md#sampled-throughput-with-three-kernel-changes)
+and their MTP counters. Separate FP8 quality runs scored **59.24% on MMLU-Pro**,
 **57.6% on BBH deduction** and **322/800 on BFCL**. The [paired
 engram tests](docs/BENCHMARKS.md#what-changes-with-the-engram-table)
 found slightly higher divergence from the original model with FP8.
@@ -363,12 +367,12 @@ It does not run checkpoint Python. For a manual setup, follow the
 
 ### Checkpoint revisions and storage
 
-**Check the revision before downloading.** The December 30
+**Check the revision before downloading.** The split-expert
 [Cyankiwi QAT release](https://huggingface.co/cyankiwi/Qwen4-35B-A3B-QAT/tree/e11e2e06fdaf60fa7384c17bf24e22ae94f829cd)
-stores each expert separately and changes model weights. Use the
+uses different model weights from the combined checkpoint. Use the
 [BF16 exporter](#build-a-single-bf16-engram-checkpoint) below to combine
 these experts before serving. The raw loader expects fused experts.
-The sizes below and earlier benchmarks used the original fused
+The sizes below and the headline benchmarks use the fused
 `cyankiwi/Qwen4-35B-A3B-QAT-HAWQ` revision
 `dce1f6dfdeb8b257c01a8837997ad5f3343e9537`. The combined checkpoint
 pairs those weights with BF16 engrams from `Qwen/Qwen4-35B-A3B`
@@ -520,13 +524,13 @@ Use the [first request](#first-request) to check readiness and send a message.
 | I want to… | Guide |
 |---|---|
 | Run a prompt, batch or score from the terminal | [CLI](docs/CLI.md) |
-| Integrate clients, tools, images or streaming | [HTTP API](docs/SERVING.md) · [Compatibility audit](docs/API_COMPATIBILITY.md) |
+| Integrate clients, tools, images or streaming | [HTTP API](docs/SERVING.md) · [API compatibility](docs/API_COMPATIBILITY.md) |
 | Size caches or install a service | [Deployment](docs/DEPLOYMENT.md) |
 | Compare speed, quality and storage | [Benchmark report](docs/BENCHMARKS.md) · [Aggregate data](docs/3090-nvlink.json) |
 | Test an existing server or reproduce a run | [Verification](docs/RELEASE_CHECKS.md) |
 | See what makes it fast and which options are active | [Performance optimizations](docs/PERFORMANCE.md) |
 | Follow a request into CUDA | [Architecture](docs/ARCHITECTURE.md) · [Decode profiling](docs/DECODE_PROFILE.md) |
-| Explore design decisions | [Design goals](PLAN.md) · [Experiment log](docs/RESEARCH.md) · [QEngine review](docs/QENGINE.md) |
+| Explore design decisions | [Design goals](PLAN.md) · [Optimization evidence](docs/RESEARCH.md) · [QEngine review](docs/QENGINE.md) |
 | Submit a change or build a release | [Contributing](CONTRIBUTING.md) · [Release packaging](docs/PACKAGING.md) |
 
 Cordite's original code uses [The Unlicense](LICENSE). See
