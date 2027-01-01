@@ -14,6 +14,14 @@ void release_layer_samples();
 struct Position {
     int t = -1, h = -1, w = -1;
 };
+// One bit per generated ID. A proposal suffix belongs to a single replay,
+// never to the committed mask. Token IDs from the prompt are excluded.
+struct PresenceMask {
+    static_assert(vocab % 64 == 0);
+    unsigned bits[vocab / 32];
+    float amount;
+    void add(int id) { bits[id / 32] |= 1u << (id % 32); }
+};
 struct Input {
     int slot, base, pos, state;
     const int *ids;
@@ -21,6 +29,9 @@ struct Input {
     Position rope, group;
     const uint16_t *visual = nullptr;
     bool compact = false;
+    const PresenceMask *presence = nullptr;
+    int proposals = 0;
+    DraftVocab draft_head = DraftVocab::full;
 };
 enum class Pass { prefill, decode, draft, verify };
 // Whole MiB available inside the long-KV allocation with eight short slots.
@@ -114,12 +125,18 @@ struct ExecutionOptions {
     bool stripe_mix = false;
     bool scan_index = false;
     bool batch_select = false;
+    bool presence_top = false;
+    bool reduced_draft = false, group_decode = false, batch_pair = false;
+    bool vision_on_second = false;
 };
 struct Resident {
     HotStats hot;
     int first_rows = 0;
     virtual ~Resident() = default;
     virtual bool supports_shortlists() const { return false; }
+    virtual bool supports_reduced_draft() const { return false; }
+    virtual bool batch_pair() const { return false; }
+    virtual bool supports_presence() const { return false; }
     virtual int tensor_rows() const { return 0; }
     uint64_t tensor_tokens = 0;
     virtual void tier(bool extended) = 0;

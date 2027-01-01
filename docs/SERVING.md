@@ -565,7 +565,7 @@ the constrained answer. Omit active tools and assistant answer prefixes
 for this mode. Unsupported schemas and incompatible combinations fail
 with `request_format`. The same constraints apply to token counting.
 
-Direct mode without tools accepts response_format.type=json_object and json_schema with a nested json_schema.schema. Responses can use text.format. The constrained decoder supports object and array roots, typed properties, items, enum, const, required, boolean additionalProperties and item counts. Declared object keys are generated in sorted order, including optional keys. It uses compact JSON and up to 128 candidates per step. Unsupported constraints or truncated JSON produce an error. Treat a failed stream as incomplete. This subset has no references, unions, arbitrary regex or general schema compiler. Grammar, penalties and wide top-k use the full vocabulary path.
+Direct mode without tools accepts response_format.type=json_object and json_schema with a nested json_schema.schema. Responses can use text.format. The constrained decoder supports object and array roots, typed properties, items, enum, const, required, boolean additionalProperties and item counts. Declared object keys are generated in sorted order, including optional keys. It uses compact JSON and up to 128 candidates per step. Unsupported constraints or truncated JSON produce an error. Treat a failed stream as incomplete. This subset has no references, unions, arbitrary regex or general schema compiler. Grammar, frequency or repetition penalties and wide sampled top-k use the full vocabulary path.
 
 ### Images
 
@@ -649,20 +649,57 @@ for the GPU memory layout.
 Each scheduler pass advances one prefill chunk per prefilling slot
 and runs ready decoders. Single-request text uses adaptive MTP. With
 two active requests, the draft depth is capped at two. Three or more
-ready decoders share a target graph. Once a stream joins a wider
+ready decoders share a target graph by default. Set `batch_pair = true`
+in `[server]` to lower that threshold to two. Once a stream joins a wider
 target-only batch it stays target-only. Image and constrained requests
 use target-only decode. For repeatable cross-batch comparisons, set
 `speculative_rejection=false` and a fixed seed. Rejection sampling
 uses a different sequence of random draws.
 
-Two Cordite request fields control speculative behavior. Both are
-optional extensions. For Chat Completions, put them at the top level.
+These speculative decoding fields are optional Cordite extensions.
+For Chat Completions, put them at the top level.
 For native `/generate`, put them inside `sampling_params`.
 
 | Field | Default | Effect |
 |---|---|---|
 | `speculative_rejection` | `true` | Accept proposals according to draft and target probabilities and sample the corrected residual on rejection. Setting it to false still permits drafting and compares against draws from the target. |
 | `prompt_lookup` | `false` | After the first draft, look for an exact 16-token suffix in this request's prompt. If a continuation fits, propose the remaining tokens from the prompt and verify them with the target. |
+| `history_copy` | `false` | Try a verified copy before running the draft layer. Useful for verbatim edits. Mutually exclusive with `prompt_lookup`. |
+| `draft_vocab` | Server setting | Select `"full"`, `"70k"`, `"103k"`, `"prompt"` or `"adaptive"`. The last four require reduced heads at startup. |
+
+Eligible MTP requests use `"adaptive"` by default. Cordite chooses a
+draft vocabulary using the last 64 prompt IDs and revisits the choice
+during generation. This can help when the response language differs
+from the prompt. Use `"prompt"` to choose once, or select a fixed head.
+The target retains all 248,320 IDs, including tokens outside the draft.
+Rejection sampling corrects for the proposal distribution. A change in
+the draft can still change a seeded answer.
+
+To opt out for a single request, send `"draft_vocab":"full"`. To disable
+reduced drafts server-wide, set `draft_vocab = "full"` in `[server]` or
+launch with `--draft-vocab full`. This skips both extra graphs and the
+optional weight copy. Requests selecting a reduced mode on such a server
+return a sampling error. Other startup modes load both reduced graphs.
+The command line overrides TOML. Check `draft_vocab` in `/server_info`
+for the startup choice and the projection counters below for actual use.
+
+History copy looks back up to 4,096 positions and also consults this
+request's prompt index. It requires an exact 16-token match, relaxed to
+four immediately after a fully accepted copy. A miss on the first
+copied token disables copying for four rounds. Both history copy and
+reduced heads require speculative text with compact scores and no tool
+callbacks. Other requests keep the usual proposal or target-only path.
+The counters `cordite_mtp_draft_70k_total`, `cordite_mtp_draft_103k_total`
+and `cordite_mtp_draft_full_total` count draft projections, while
+`cordite_mtp_copy_rounds_total` counts attempted history copies.
+
+Leave both `history_copy` and `batch_pair` off for general use. Try
+`"history_copy":true` on edits that reproduce long spans. Scanning
+and indexing cost time even if no continuation matches, and a rejected
+copy still needs verification. Try `batch_pair` for two simultaneous
+streams with low draft acceptance. Predictable output can lose more
+from giving up MTP than it gains from batching. See the
+[paired measurements](BENCHMARKS.md#copying-and-two-client-batching).
 
 Prompt lookup can save draft launches on verbatim edits. It adds up to
 256 KiB of index entries per request and can lower acceptance for new
@@ -1033,6 +1070,10 @@ for the GPU comparison procedure.
 | `prepare_prefill` | Prepare 304 MiB of mixer matrices and 180 MiB of attention input matrices per GPU in the short Tensor Core plan. This reduces the maximum in-pool row cache from 670 to 186 MiB per GPU. |
 | `shard_draft` | With NVLink, store the original BF16 embeddings and their scalar draft projections across both GPUs. Remote token reads use peer memory. Without NVLink each rank retains a full original table. |
 | `group_verify` | Group repeated experts across the two to five target positions of a speculative step when using expert parallelism. This adds one collection kernel per layer. |
+| `group_decode` | Defaults to true. Group repeated experts for four to seven independent rows as well. Eight already use grouping. |
+| `batch_pair` | Defaults to false. Two ready decoders share a target-only graph and remain target-only. This can help unpredictable text and slow predictable output. |
+| `presence_top` | Defaults to true. Apply presence alone in FP32 before the tile sort for greedy or top-k up to 32. Frequency or repetition penalties, tool callbacks and constrained steps can require full scores. |
+| `draft_vocab` | Defaults to `"adaptive"`. Reduced modes capture two extra graphs per active KV layout. NVLink peers with enough spare VRAM can share projection work using a 256.25 MiB copy on GPU 1. See [decode scheduling](#decode-scheduling). |
 | `stripe_mix` | Assign one warp per verification position in the same block. These warps use the same mixer weight row with separate accumulators. |
 | `scan_index` | For scalar and speculative decode, keep the four index queries in registers and interleave the reductions across heads. |
 | `batch_select` | Read eight stripes of sparse index scores at a time during exact selection in scalar and speculative decode. The policy for ties stays the same. |

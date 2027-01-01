@@ -1,5 +1,6 @@
 #pragma once
 #include "resident.hpp"
+#include "draft_policy.hpp"
 #include <cub/block/block_load.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
@@ -21,12 +22,14 @@ struct alignas(16) Step {
     int prepared = 0;
     int rollback_offset = 0; // Relative to lane, only used on verification writes.
     int previous = eos, older = eos;
+    const unsigned *seen = nullptr;
+    float presence = 0;
     void history(const int *ids, int t) {
         previous = t ? ids[t - 1] : eos;
         older = t > 1 ? ids[t - 2] : eos;
     }
 };
-static_assert(sizeof(Step) == 80);
+static_assert(sizeof(Step) == 96);
 
 // A stable descriptor in each rank's short-KV pool. Only local threads
 // touch its tags. The owner writes both PLE inputs before the layer-zero
@@ -357,6 +360,22 @@ template <int N, class Out> __global__ void planes_mv(const B *matrix, const B *
     if (threadIdx.x % 32 == 0)
         for (int r = 0; r < N; r++)
             at(out, r)[row] = Out(y[r]);
+}
+// A reduced proposal scores a prefix of the first vocabulary shard and
+// both original tails. Optionally split the prefix across both GPUs.
+static_assert(draft_small % tile == 0 && draft_wide % tile == 0 &&
+              (vocab / 2 - draft_tail) % tile == 0 && 2 * draft_wide <= vocab / 2 - draft_tail);
+__global__ void draft_projection(const B *matrix, const B *middle, const B *x, float *out, int width) {
+    int row = blockIdx.x * 2 + threadIdx.x / 32;
+    if (row >= width)
+        row += vocab / 2 - width - draft_tail;
+    float y[1];
+    if (middle && row < width)
+        plane_dot(middle, draft_extra, row + width - draft_small, x, y);
+    else
+        plane_dot(matrix, vocab / 2, row, x, y);
+    if (threadIdx.x % 32 == 0)
+        out[row] = y[0];
 }
 struct Projection {
     const B *weight;
@@ -996,18 +1015,39 @@ __global__ void combine(const float *local, const float *other, const Routing *r
 
 // Each rank retains the best 32 logits per tile. No discarded entry can
 // enter a global top-k of at most 32. Ties retain ascending vocabulary ID.
-__global__ void local_top(const float *logits, Candidate *out, int base, bool mapped = false) {
+__global__ void local_top(const float *logits, Candidate *out, int base, bool mapped = false,
+                          const Step *steps = nullptr, int width = vocab / 2) {
     logits = at(logits);
     out = mapped ? out + blockIdx.z * (vocab * sizeof(float) / sizeof(Candidate)) : at(out);
+    int start = blockIdx.x * tile;
+    if (start >= width && start < vocab / 2 - draft_tail) {
+        // merge_tiles reads every tile head and rejects infinities. Never
+        // expose stale scores from a previous, larger projection.
+        if (threadIdx.x < keep)
+            out[blockIdx.x * keep + threadIdx.x] = {-FLT_MAX, base + start + int(threadIdx.x)};
+        return;
+    }
+    if (base && start < width)
+        base = width;
     using Sort = cub::BlockRadixSort<float, 256, 4, int>;
     __shared__ typename Sort::TempStorage temp;
     float values[4];
     int ids[4];
     bool invalid = false;
+    // Four consecutive IDs per lane, always inside a single aligned word.
+    // Apply the original FP32 subtraction before truncating the sorted tile.
+    // With no penalty, the ordinary graph reads only its on-device step.
+    float amount = steps ? at(steps)->presence : 0.f;
+    int first = blockIdx.x * tile + threadIdx.x * 4;
+    unsigned bits = 0;
+    if (amount && first < vocab / 2)
+        bits = at(steps)->seen[(base + first) / 32] >> (first % 32);
     for (int i = 0; i < 4; i++) {
         int j = blockIdx.x * tile + threadIdx.x * 4 + i;
         ids[i] = j + base;
         values[i] = j < vocab / 2 ? logits[j] : -INFINITY;
+        if (bits & (1u << i))
+            values[i] = __fsub_rn(values[i], amount);
         invalid |= j < vocab / 2 && !isfinite(values[i]);
     }
     int bad = __syncthreads_or(invalid);

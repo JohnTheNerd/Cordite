@@ -162,6 +162,8 @@ struct Rank {
     State *st = nullptr;
     State *snapshots = nullptr;
     B *pool = nullptr;
+    B *draft_middle = nullptr;
+    static constexpr size_t middle_bytes = size_t(draft_extra) * 1025 * sizeof(unsigned);
     B *peer_y = nullptr;
     float *peer_partial = nullptr;
     B *peer_block = nullptr;
@@ -185,6 +187,8 @@ struct Rank {
             cudaStreamSynchronize(stream);
         if (staging)
             cudaFreeHost(staging);
+        if (draft_middle)
+            cudaFree(draft_middle);
         if (arena)
             cudaFree(arena);
         if (w)
@@ -472,7 +476,8 @@ struct Rank {
     }
     template <int bits, int group> void routed(const std::string &p, float *result) {
         if (expert_parallel) {
-            if ((independent && rows == 8) || (verify && options.group_verify)) {
+            if ((independent && (rows == 8 || (options.group_decode && rows >= 4))) ||
+                (verify && options.group_verify)) {
                 collect_decode<<<1, 128, 0, stream>>>(w, id, rows);
                 grouped_expert<bits, group, false><<<dim3(128, rows * 8), 128, 0, stream>>>(
                     packed(p + "experts.gate_up_proj"), w, nullptr);
@@ -638,20 +643,28 @@ struct Rank {
     // External event nodes are legal only during capture. Terminal
     // prefill also calls finish directly, outside the replay graph.
     void finish(float *logits, bool draft = false, cudaEvent_t head_start = nullptr,
-                cudaEvent_t head_end = nullptr) {
+                cudaEvent_t head_end = nullptr, int width = vocab / 2) {
         read_hc(draft ? "mtp.hyper_connection_mixer." : "hyper_connection_mixer.", true);
         if (head_start)
             CUDA(cudaEventRecordWithFlags(head_start, stream, cudaEventRecordExternal));
-        mv("lm_head", w->x, w->logits, vocab / 2, 2048);
+        if (width < vocab / 2) {
+            require(draft && compact && rows == 1 && (!id || !width || draft_middle),
+                    "Invalid draft head");
+            draft_projection<<<(width + draft_tail) / 2, 64, 0, stream>>>(
+                weight("lm_head.weight"), draft_middle, w->x, w->logits, width);
+        } else
+            mv("lm_head", w->x, w->logits, vocab / 2, 2048);
         if (head_end)
             CUDA(cudaEventRecordWithFlags(head_end, stream, cudaEventRecordExternal));
         if (compact && options.direct_top) {
             // Replay owns mapped pinned memory. The graph join and host
             // wait still precede sampling, even for a one-row proposal.
             auto out = reinterpret_cast<Candidate *>(logits) + id * shortlist;
-            local_top<<<grid(tiles), 256, 0, stream>>>(w->logits, out, id * vocab / 2, true);
+            local_top<<<grid(tiles), 256, 0, stream>>>(w->logits, out, id * vocab / 2, true,
+                                                       &w->step, width);
         } else if (compact) {
-            local_top<<<grid(tiles), 256, 0, stream>>>(w->logits, w->candidates, id * vocab / 2);
+            local_top<<<grid(tiles), 256, 0, stream>>>(w->logits, w->candidates, id * vocab / 2,
+                                                       false, &w->step, width);
             CUDA(cudaMemcpy2DAsync(reinterpret_cast<char *>(logits) + id * sizeof(w->candidates),
                                    vocab * sizeof(float), w->candidates, sizeof(Workspace),
                                    sizeof(w->candidates), rows, cudaMemcpyDeviceToHost, stream));
@@ -804,6 +817,32 @@ static void upload(const Model &model, Rank *ranks) {
         CUDA(cudaDeviceSynchronize());
     }
 }
+// Keep adaptive proposals available on host transport and tight layouts.
+// Balancing is optional. Never take space reserved for vision or base graphs.
+static void prepare_draft(Rank *ranks, bool nvlink, bool vision_on_second) {
+    if (nvlink) {
+        CUDA(cudaSetDevice(1));
+        size_t free, total;
+        CUDA(cudaMemGetInfo(&free, &total));
+        const size_t reserve = (512ull + (vision_on_second ? 896 : 0)) << 20;
+        if (free > Rank::middle_bytes + reserve) {
+            auto status = cudaMalloc(&ranks[1].draft_middle, Rank::middle_bytes);
+            if (status == cudaErrorMemoryAllocation)
+                cudaGetLastError(); // Optional copy lost a race with another allocation.
+            else
+                CUDA(status);
+        }
+        if (ranks[1].draft_middle) {
+            auto src = reinterpret_cast<const unsigned *>(ranks[0].weight("lm_head.weight"));
+            auto dst = reinterpret_cast<unsigned *>(ranks[1].draft_middle);
+            CUDA(cudaMemcpyPeer(dst, 1, src + draft_small * 1024, 0, size_t(draft_extra) * 4096));
+            CUDA(cudaMemcpyPeer(dst + draft_extra * 1024, 1, src + (vocab / 2) * 1024 + draft_small,
+                                0, draft_extra * sizeof(unsigned)));
+        }
+        CUDA(cudaSetDevice(0));
+    }
+    std::cerr << "draft_projection=" << (ranks[1].draft_middle ? "balanced" : "local") << "\n";
+}
 #include "resident.cuh"
 Placement placement(bool use_tensor) {
     Placement p;
@@ -854,7 +893,8 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
     }
     std::cerr << "kv_storage=" << (long_kv ? "fp8_e5m2" : "bf16") << " index=bf16" << "\n";
     auto start = Clock::now();
-    bool peer = topology(false) && !host;
+    bool link = false;
+    bool peer = topology(false, &link) && !host;
     if (host)
         std::cerr << "override=pinned-host\n";
     Rank ranks[2] = {Rank(0), Rank(1)};
@@ -869,8 +909,9 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
             rank.snapshots = rank.st + max_verify;
         }
     }
-    bool compact = !sampling.score && !probe && !sampling.penalized() &&
+    bool compact = !sampling.score && !probe && !sampling.frequency && sampling.repetition == 1 &&
                    (sampling.temperature == 0 || sampling.top_k <= keep);
+    bool reduced = model.mtp && compact && sampling.draft_vocab != DraftVocab::full;
     for (auto &rank : ranks)
         rank.compact = compact;
     if (peer)
@@ -880,6 +921,8 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
             ranks[r].peer_block = ranks[1 - r].w->block + r * 1024;
         }
     upload(model, ranks);
+    if (reduced)
+        prepare_draft(ranks, peer && link, false);
     std::unique_ptr<tensor::Plan> plan;
     HotStats hot;
     Prefetch prefetch(ranks, hot);
@@ -928,6 +971,10 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
             replay.capture(model, Replay::tail_graph);
         if (model.mtp) {
             replay.capture(model, Replay::draft_graph);
+            if (reduced) {
+                replay.capture(model, Replay::small_draft);
+                replay.capture(model, Replay::wide_draft);
+            }
             for (int d = 1; d <= 4; d++)
                 if (!sampling.depth || sampling.depth == d)
                     replay.capture(model, Replay::verification(d));
@@ -960,8 +1007,14 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
                     first = decode = Clock::now();
             }
             seen.clear();
+            DraftPolicy draft;
+            draft.start(prompt, reduced ? sampling.draft_vocab : DraftVocab::full);
+            PresenceMask presence{};
+            presence.amount = compact ? sampling.presence : 0.f;
             auto emit = [&](int token) {
-                if (sampling.penalized())
+                if (presence.amount)
+                    presence.add(token);
+                else if (sampling.penalized())
                     seen[token]++;
                 if (request)
                     request->output.push_back(token);
@@ -1010,7 +1063,9 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
                             }
                         }
                         input.step[0] = {0, pos - 1 + j, ids[pos + j], j ? -1 : source};
-                        replay.run(Replay::draft_graph);
+                        if (presence.amount)
+                            input.penalty(0, presence, ids.data() + pos + 1, j);
+                        replay.run(Replay::proposal(draft.head, Replay::draft_graph));
                         proposals[j] = probabilities(input.logits, j);
                         ids.push_back(proposals[j].draw(uniform()));
                         // Commit to verifying this proposal, then decide whether
@@ -1029,6 +1084,8 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
                     for (int j = 0; j < verify_rows; j++) {
                         int t = pos + j;
                         input.step[j] = {ids[t], t, j + 1 < verify_rows ? ids[t + 1] : 0};
+                        if (presence.amount)
+                            input.penalty(j, presence, ids.data() + pos + 1, j);
                     }
                     auto ready = Clock::now();
                     input.step[0].state_slot = state_slot;
@@ -1045,6 +1102,8 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
                                                   uniform());
                         } else
                             token = target.draw(uniform());
+                        if (reduced && sampling.draft_vocab == DraftVocab::adaptive)
+                            draft.observe(target);
                         ++used;
                         ++n;
                         emit(token);
@@ -1099,6 +1158,8 @@ void generate(const Model &model, Engrams &table, const std::vector<int> &prompt
                     b = Clock::now();
                     input.step[0].state_slot = state_slot;
                     state_slot = 0;
+                    if (n && presence.amount)
+                        input.penalty(0, presence, nullptr, 0);
                     replay.run(rows == chunk_rows  ? Replay::chunk_graph
                                : rows == tail_rows ? Replay::tail_graph
                                                    : int(pos + 1 >= int(prompt.size())));

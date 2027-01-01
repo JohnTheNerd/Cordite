@@ -6,6 +6,16 @@ struct Replay {
         Step step[chunk_rows];
         Embedding embedding[chunk_rows];
         float logits[8 * vocab];
+        PresenceMask masks[8];
+
+        void penalty(int row, const PresenceMask &committed, const int *prefix, int count) {
+            auto &mask = masks[row];
+            mask = committed;
+            for (int i = 0; i < count; ++i)
+                mask.add(prefix[i]);
+            step[row].seen = mask.bits;
+            step[row].presence = mask.amount;
+        }
     };
     Rank *ranks;
     Buffer *buffer = nullptr;
@@ -14,7 +24,11 @@ struct Replay {
     static constexpr int tail_graph = 2, chunk_graph = 3, draft_graph = 4;
     static constexpr int verification(int depth) { return draft_graph + depth; }
     static constexpr int multi = 9, fast = multi + 9;
-    cudaGraphExec_t graphs[2 * fast]{};
+    static constexpr int small_draft = 2 * fast, wide_draft = small_draft + 1;
+    static int proposal(DraftVocab head, int full) {
+        return head == DraftVocab::small ? small_draft : head == DraftVocab::wide ? wide_draft : full;
+    }
+    cudaGraphExec_t graphs[wide_draft + 1]{};
     cudaEvent_t events[2]{};
     cudaEvent_t begin{}, end{}, head_start{}, head_end{};
     explicit Replay(Rank *ranks) : ranks(ranks) {
@@ -55,7 +69,8 @@ struct Replay {
         CUDA(cudaStreamWaitEvent(ranks[id].stream, events[1 - id], 0));
     }
     void capture(const Model &model, int index) {
-        int mode = index % fast;
+        int width = index == small_draft ? draft_small : index == wide_draft ? draft_wide : 0;
+        int mode = width ? draft_graph : index % fast;
         bool independent = mode > multi, draft = mode == draft_graph,
              verify = mode > draft_graph && !independent,
              logits = mode == 1 || verify || draft || independent;
@@ -124,9 +139,15 @@ struct Replay {
             for (int r = 0; r < 2; r++) {
                 CUDA(cudaSetDevice(r));
                 auto &rank = ranks[r];
-                if (logits)
+                if (logits) {
+                    // Without a middle-row copy GPU 0 owns the entire prefix.
+                    // Both ranks still project the tails of their original shards.
+                    int prefix = vocab / 2;
+                    if (width)
+                        prefix = ranks[1].draft_middle ? width : (r ? 0 : 2 * width);
                     rank.finish(buffer->logits, draft, r ? nullptr : head_start,
-                                r ? nullptr : head_end);
+                                r ? nullptr : head_end, prefix);
+                }
                 if (!draft && model.mtp && !independent) {
                     if (logits)
                         CUDA(cudaMemcpy2DAsync(rank.w->target, sizeof(Workspace), rank.w->residual,

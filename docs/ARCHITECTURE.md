@@ -316,11 +316,37 @@ state for batches of 2,048 normalized rows and clears it before use.
 The projection uses the scalar dot product and its BF16 rounding
 boundary. Tensor Core draft preparation retains its own arithmetic.
 Only the token embedding term is static. The hidden projection, draft
-attention and full vocabulary head still run on every proposal.
+attention and output projection remain dynamic for learned proposals.
+
+Eligible MTP requests default to adaptive selection among 70,144,
+102,912 and 248,320 IDs. The smaller heads project the first 65,536
+or 98,304 IDs and the final 2,304 IDs from each original shard. With
+NVLink and spare VRAM, GPU 1 takes half the prefix using a shared copy
+of rows 32,768 through 98,303 and their bit masks. Otherwise GPU 0
+projects the entire prefix. Both GPUs always handle their own tails.
+The local layout saves 256.25 MiB. Startup logs report
+`draft_projection=balanced` or `draft_projection=local` when reduced
+heads are enabled. Only the balanced path has been timed.
+
+The [policy](../src/draft_policy.hpp)
+initializes from the prompt and estimates how much filtered target mass
+each draft would omit. Only committed verification positions contribute.
+It updates the estimate with weight 1/24 and checks every eight positions.
+It expands above 4% missing from the small head or 12% from the wider
+head and shrinks at 1.5% and 5% respectively. Graph selection changes
+between rounds. The verifier uses the actual normalized proposal,
+including a point mass for a copy. The target always projects every ID.
+
+For presence alone the scheduler can keep a bit per generated ID in
+each slot. A pinned copy per graph row also includes that row's proposal
+prefix. The tile sorter applies FP32 subtraction before selecting
+candidates. A rejected suffix never changes the committed mask.
 
 A single eligible text request can use adaptive speculative decoding.
-Two active jobs limit draft depth to two. Wider decode batches use
-target-only graphs. Image and structured JSON requests use target-only
+With multiple active jobs, draft depth is capped at two. Three or more
+ready decoders share a target-only graph. With `batch_pair` enabled,
+two ready decoders also use that graph at their own width. Streams
+stay target-only after joining. See the [two-client measurements](BENCHMARKS.md#copying-and-two-client-batching). Image and structured JSON requests use target-only
 decode. Rejection sampling can consume random draws differently between
 runs. To compare seeded outputs across batch widths use
 `speculative_rejection=false` on synthetic inputs. The reported
@@ -363,8 +389,9 @@ rows. Integer atomics assign jobs to blocks. Their order can change,
 but each output goes back to its original token and top-k slot. The
 weighted sum retains its original order. The list fits inside the
 existing gate/up scratch buffer. With `group_verify`, verification uses
-the same kernel with only the live two to five positions. Smaller
-independent batches, prefill and host transport keep their previous paths. See the [profile and
+the same kernel with only the live two to five positions. With
+`group_decode`, four through seven independent rows use it too.
+Prefill and host transport keep their previous paths. See the [profile and
 numerical checks](DECODE_PROFILE.md#grouped-expert-results).
 
 One prefill chunk can run before other jobs resume. A large prefill can

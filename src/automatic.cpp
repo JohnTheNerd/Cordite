@@ -192,6 +192,7 @@ toml::table profile(const std::string &dir, const std::string &source, EngramFor
     bool wide = gpu.peer && tensor;
     toml::table server{{"name", "qwen4-35b-a3b"}, {"effort", "xhigh"}, {"vision", true},
                        {"long_kv", true}, {"slots", layout.slots}, {"vision_device", layout.vision_device}, {"hot_mib", hot}, {"tensor_core", wide},
+                       {"draft_vocab", "adaptive"}, {"group_decode", true},
                        {"group_verify", true}, {"shard_draft", gpu.nvlink}, {"prepare_prefill", wide},
                        {"stripe_mix", true}, {"scan_index", true}, {"batch_select", true}};
     if (hot < 0)

@@ -9,20 +9,21 @@ same two GPUs. The shared context pool scales to **1,048,576 tokens**.
 
 | [Prompt processing](#peak-speeds) | [Single-stream decode](#throughput-by-context-length) | [Eight-stream decode](#eight-clients-at-once) |
 |---|---|---|
-| **12,068 tokens/s peak prefill** | **340.4 tokens/s peak decode** | **689.4 output tokens/s combined peak** |
-| 11,518 tokens/s median at 8K | 248.4 tokens/s pooled at 1K | 671.3 tokens/s pooled across nine bursts |
+| **12,147 tokens/s peak prefill** | **376.1 tokens/s peak decode** | **655.4 output tokens/s combined peak** |
+| 11,677 tokens/s median at 8K | 288.5 tokens/s pooled at 1K | 637.6 tokens/s pooled across nine bursts |
 
 Measured on **two 24 GiB RTX 3090s with NVLink and 32 GiB of RAM**.
 The warm [BF16 service](docs/DEPLOYMENT.md#warm-bf16-profile) processed
-every prompt from scratch. The single-stream peaks came from an 8K code
-prompt and a 44-token tool call with xhigh reasoning. At 261,120 input
-tokens, pooled decode reached **202.1 tokens/s**. Across eight streams,
-including prompt processing, Cordite delivered **625.9 tokens/s** from
+every prompt from scratch in the context sweep. Peak prefill came
+from an 8,192-token tool prompt. Peak decode came from a 44-token
+tool call with xhigh reasoning. At 261,120 input
+tokens, pooled decode reached **217.2 tokens/s**. Across eight streams,
+including prompt processing, Cordite delivered **596.1 tokens/s** from
 first send to last token. [See the workloads and timing windows](docs/BENCHMARKS.md#live-bf16-throughput).
 
 [Quick start](#quick-start) · [First request](#first-request) ·
 [Build](#build) · [Weights](#checkpoints) · [API](docs/SERVING.md) ·
-[Benchmarks](docs/BENCHMARKS.md) · [68 optimizations](docs/PERFORMANCE.md#optimization-catalog)
+[Benchmarks](docs/BENCHMARKS.md) · [74 optimizations](docs/PERFORMANCE.md#optimization-catalog)
 
 ## Quick start
 
@@ -103,7 +104,7 @@ for the original BF16 table. Smaller caches keep using disk. On NVLink
 systems, optional GPU caching can serve hot rows directly. The CLI
 and HTTP server run without Python.
 
-The [compression parity test](docs/BENCHMARKS.md#cpu-compression-inference-parity)
+The earlier [compression parity test](docs/BENCHMARKS.md#cpu-compression-inference-parity)
 matched all 559 full-vocabulary score vectors bit for bit and reproduced
 all 31 chat responses with the same checkpoint.
 
@@ -117,35 +118,53 @@ all 31 chat responses with the same checkpoint.
 - **Share the cost of a weight read.** Group tokens routed to the same
   expert. [Grouped verification](docs/BENCHMARKS.md#isolating-speculative-work)
   cut median round time by **3.92%** across three fixed-history lengths.
+- **Apply presence penalties on the GPU.** Eligible direct requests keep
+  the compact candidate path. In a [384-token comparison](docs/RESEARCH.md#integrated-checks),
+  Python rose from **225.7 to 302.6 tokens/s** with full drafts and to
+  **327.0** with adaptive drafts. Writing rose from **152.4 to 186.8**
+  and then **198.1**.
 - **Switch strategy as callers join.** Draft ahead for one or two eligible
   decoders. With three to eight ready, run one batched target graph.
   The [width sweep](docs/BENCHMARKS.md#when-does-mtp-switch-off) shows
-  throughput and draft counts for each client count.
+  throughput and draft counts for each client count. Four to seven
+  independent rows now share expert reads as eight already did.
+  [Two-client batching and history copying](docs/BENCHMARKS.md#copying-and-two-client-batching)
+  remain opt-in because both slowed some workloads.
+- **Adapt the draft vocabulary per request.** Eligible MTP steps choose
+  among 70K, 103K and full coverage as generation progresses. The target
+  verifies every proposal with its full vocabulary. A [paired sweep](docs/RESEARCH.md#request-local-draft-vocabulary)
+  measured **5.5% faster decode** over full drafts with the same presence
+  optimization. Seeded replies can change under rejection sampling.
+  Use `--draft-vocab full` or [opt out per request](docs/SERVING.md#decode-scheduling).
 - **Reuse a conversation's prefix.** With prefix caching enabled, a
   [16K repeat test](docs/BENCHMARKS.md#automatic-prefix-reuse) measured
   **1.87 ms** median server time to first token. The headline runs bypassed reuse.
 
-Explore all [68 optimizations](docs/PERFORMANCE.md#optimization-catalog)
+Explore all [74 optimizations](docs/PERFORMANCE.md#optimization-catalog)
 for the full list, individual comparisons and trade-offs. Measurements
 come from separate experiments and cannot be added together.
 
 ## How fast?
 
-For single-stream measurements we sent **57 uncached requests** to a warm Cordite server on two RTX
-3090s with NVLink and 32 GiB of RAM. All 160,003,584 original BF16
+For the context and answer tests we sent **57 uncached requests**
+to a warm Cordite server on two RTX 3090s with NVLink and 32 GiB of RAM. All 160,003,584 original BF16
 engram rows fit in RAM using lossless compression. Eight slots, vision
-and long context were enabled. One request ran at a time.
+and long context were enabled. We used adaptive drafts with balanced
+projection. GPU presence penalties and expert grouping were enabled. History
+copying and two-client batching were off. One request ran at a time.
+See the [before and after comparison](docs/BENCHMARKS.md#what-changed-with-the-new-defaults)
+for the same workloads with the earlier defaults.
 
 ### Peak speeds
 
 These are the fastest individual observations in the xhigh context
-sweep. They came from different requests. The tool call returned a
-validated function name and arguments. Tool execution time is excluded.
+sweep. They came from different requests. We checked the function
+name and arguments without executing the tool.
 
 | Fastest single request | Rate (tok/s) | Input tokens | Task | Output tokens |
 |---|---:|---:|---|---:|
-| Prefill | 12,067.9 | 8,192 | code | 192 |
-| Decode | 340.4 | 1,024 | tools | 44 |
+| Prefill | 12,146.5 | 8,192 | tools | 44 |
+| Decode | 376.1 | 1,024 | tools | 44 |
 
 ### Throughput by context length
 
@@ -157,11 +176,11 @@ by their combined decode time.
 
 | Input tokens | Prefill (tok/s) | First token (s) | Writing | Code | Tool call | Pooled decode |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1,024 | 9,560 | 0.108 | 261.9 | 223.3 | 336.9 | 248.4 |
-| 8,192 | 11,518 | 0.715 | 214.6 | 219.8 | 295.0 | 225.2 |
-| 16,384 | 11,051 | 1.490 | 231.4 | 235.4 | 299.4 | 240.3 |
-| 65,536 | 10,281 | 6.398 | 221.8 | 233.6 | 284.9 | 234.0 |
-| 261,120 | 8,990 | 29.147 | 175.1 | 201.7 | 243.0 | 202.1 |
+| 1,024 | 9,499 | 0.108 | 282.3 | 276.8 | 373.5 | 288.5 |
+| 8,192 | 11,677 | 0.705 | 230.1 | 239.7 | 351.4 | 244.0 |
+| 16,384 | 11,140 | 1.477 | 248.4 | 237.6 | 329.6 | 251.6 |
+| 65,536 | 10,321 | 6.376 | 238.9 | 250.1 | 313.0 | 251.6 |
+| 261,120 | 9,037 | 28.988 | 186.2 | 220.4 | 265.8 | 217.2 |
 
 All 15 tool calls finished. The writing and coding probes spent all
 192 tokens reasoning. Those columns measure model generation speed.
@@ -171,16 +190,24 @@ The first token may belong to reasoning, well before visible answer text.
 
 We repeated the 1,024-token writing and coding prompts with a 4,096-token
 allowance, three times per mode. Direct mode returned a complete
-response every time. With xhigh, both prompts used the full allowance
-on reasoning. Finished means the model stopped with visible content.
-We did not grade the prose or run the generated code.
+response every time. With xhigh the writing prompt finished, while
+the coding prompt spent all 4,096 tokens on reasoning. Finished means
+the model stopped with visible content. We did not grade the prose
+or run the generated code.
 
 | 1K input | Mode | Finished answers | Median output | Median reasoning | Pooled decode (tok/s) | Median HTTP time (s) |
 |---|---|---:|---:|---:|---:|---:|
-| Writing | Direct | 3/3 | 970 | 0 | 157.4 | 6.269 |
-| Code | Direct | 3/3 | 3,613 | 0 | 233.2 | 15.578 |
-| Writing | xhigh | 0/3 | 4,096 | 4,096 | 258.8 | 15.920 |
-| Code | xhigh | 0/3 | 4,096 | 4,096 | 271.1 | 15.207 |
+| Writing | Direct | 3/3 | 1,020 | 0 | 197.9 | 5.247 |
+| Code | Direct | 3/3 | 3,412 | 0 | 349.4 | 9.854 |
+| Writing | xhigh | 3/3 | 1,899 | 1,006 | 227.7 | 8.429 |
+| Code | xhigh | 0/3 | 4,096 | 4,096 | 274.5 | 14.996 |
+
+Direct coding went from **233.2 to 349.4 tokens/s** and from 15.578 to
+9.854 seconds per reply. The new response was also 201 tokens shorter.
+Writing with xhigh went from **258.8 down to 227.7 tokens/s**, but
+returned an answer in 8.429 seconds. The earlier run hit the limit at
+15.920 seconds with no visible answer. Each set of three repetitions
+used the same seed, so these results represent one response per case.
 
 The [benchmark report](docs/BENCHMARKS.md#live-bf16-throughput) includes
 every timing range, MTP acceptance and the service log cross-check.
@@ -188,15 +215,28 @@ The [reproduction commands](docs/RELEASE_CHECKS.md#live-speed-checks)
 use synthetic inventory text. These are warm source-build results.
 Startup, download and simultaneous users have separate costs.
 
+### Sustained single-stream decode
+
+The medians were **233.36 tokens/s for writing** and **348.59 for code**.
+Both cleared the [original targets](PLAN.md#how-to-judge-a-change) of 200 and 300 tokens/s.
+The [sustained benchmark](docs/BENCHMARKS.md#sustained-single-stream-decode)
+uses 48 native requests across three passes. Each generates 2,048
+tokens, even after EOS. Timing starts after the update containing
+token 128. These rates measure continued generation without chat
+formatting or normal stopping.
+
 ### Eight clients at once
 
-Eight simultaneous writers reached **688.6 output tokens/s** pooled
-over three bursts. The fastest burst reached **689.4**. Across all nine
-bursts, eight clients generated **27,648 tokens in 44.17 seconds** of
+Eight simultaneous writers reached **653.9 output tokens/s** pooled
+over three bursts. The fastest writing burst reached **655.4**. Across all nine
+bursts, eight clients generated **27,648 tokens in 46.38 seconds** of
 request time. This includes prefill and excludes idle gaps. The native
 streaming test used short prompts and forced 384 tokens per stream.
 [Throughput by client count](docs/BENCHMARKS.md#eight-clients-on-the-live-bf16-service)
 shows how the scheduler switches from speculation to batched decode.
+Pooled simultaneous decode was **5.0% slower** than the earlier run.
+The timed bursts used just three MTP rounds. The two builds ran in
+separate sessions with no fixed seed for this workload.
 
 ### Context, memory and startup
 
@@ -232,6 +272,15 @@ For multiple users, read [how queueing and replay work](docs/SERVING.md#scheduli
 The pinned combined checkpoint uses original BF16 engrams. To use
 FP8 engrams, supply a fused QAT checkpoint with a bundled FP8 table. Changing
 the table, KV precision or arithmetic can change routing and answers.
+
+Adaptive drafting keeps all 248,320 target IDs and the existing KV
+tiers. In [verification checks](docs/RESEARCH.md#integrated-checks), all
+630 batched target vectors matched serial results byte for byte.
+Rejection sampling corrects for the draft distribution, but can use
+different random draws when coverage or concurrency changes. Across
+48 paired runs, 19 adaptive outputs matched the full-draft token hash.
+A separate [fixed-draw check](docs/RESEARCH.md#request-local-draft-vocabulary)
+matched all 36 pairs. These checks do not remeasure task accuracy.
 
 With **BF16 engrams**, an earlier build scored **59.18% on 12,032
 MMLU-Pro questions** using two examples, thinking off and answer-letter

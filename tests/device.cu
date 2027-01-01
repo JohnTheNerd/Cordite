@@ -188,6 +188,33 @@ void shortlist_ties() {
     for (int i = 0; i < keep; i++)
         require(output[i].id == vocab / 2 + i, "Shortlist tie");
     require(output[shortlist - keep].id == vocab - 1, "Last tile maximum");
+    // A stale score in the gap must never be used. Penalizing the first
+    // remapped ID should instead select its next neighbor on rank one.
+    Step *step;
+    PresenceMask *mask;
+    check(cudaMallocManaged(&step, sizeof(Step)));
+    check(cudaMallocManaged(&mask, sizeof(PresenceMask)));
+    *step = {};
+    *mask = {};
+    step->seen = mask->bits;
+    step->presence = 1.5f;
+    for (int width : {draft_small, draft_wide}) {
+        mask->add(width);
+        logits[width] = 1000.f;
+        local_top<<<tiles, 256>>>(logits, output, vocab / 2, false, step, width);
+        check(cudaDeviceSynchronize());
+        require(output[0].id == width + 1 && output[0].value == 1.f, "Remapped penalty");
+        require(output[width / tile * keep].value == -FLT_MAX, "Stale draft gap");
+        require(output[shortlist - keep].id == vocab - 1, "Draft tail mapping");
+        logits[width] = 1.f;
+    }
+    // Without a middle copy, rank one projects only its original tail.
+    local_top<<<tiles, 256>>>(logits, output, vocab / 2, false, step, 0);
+    check(cudaDeviceSynchronize());
+    require(output[0].value == -FLT_MAX && output[shortlist - keep].id == vocab - 1,
+            "Local draft tail mapping");
+    check(cudaFree(step));
+    check(cudaFree(mask));
     check(cudaFree(logits));
     check(cudaFree(output));
 }

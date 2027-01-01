@@ -5,6 +5,10 @@ for the current measurements, or the [FP8 sweep](BENCHMARKS.md#context-and-specu
 for the server settings used in the December 29 kernel comparisons. The profiles below isolate work inside the
 engine. Fixed proposals control what gets verified on each pass.
 They cannot predict how many proposals a sampled request will accept.
+These profiles predate adaptive vocabulary selection, GPU presence
+penalties and grouped expert reads at widths four through seven.
+For those changes see the [draft comparison](RESEARCH.md#request-local-draft-vocabulary)
+and [multi-client trials](BENCHMARKS.md#copying-and-two-client-batching).
 
 - [Verification costs](#where-verification-time-goes) and [kernel comparisons](#parallel-mixers-and-sparse-indexing)
 - [Eight-way decode](#eight-way-decode) and [concurrent HTTP streams](#eight-concurrent-http-streams)

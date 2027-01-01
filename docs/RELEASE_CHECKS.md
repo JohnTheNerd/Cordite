@@ -23,7 +23,12 @@ and [serving guide](SERVING.md) describe the checkpoint and memory requirements.
 Use one warm loopback server and a quiet window. The [benchmark client](../tests/live_speed.py)
 requires Python 3.11+ and no model files. Set `CORDITE_API_KEY` in its
 environment for an authenticated service. Verify the [BF16 profile](DEPLOYMENT.md#warm-bf16-profile)
-first. Do not start a second server. Running the three commands sequentially
+first. Confirm `draft_vocab = "adaptive"` in `/server_info` and enable
+`presence_top` and `group_decode` in the server configuration. Confirm
+`draft_projection=balanced` in startup logs for a matching layout.
+Use deltas of the [projection counters](SERVING.md#decode-scheduling)
+to distinguish adaptive eligibility from actual reduced-head use. Leave
+`batch_pair` and request-level copying off. Do not start a second server. Running the three commands sequentially
 reproduces the workload behind the [headline results](BENCHMARKS.md#live-bf16-throughput).
 
 ~~~sh
@@ -32,6 +37,10 @@ python3 tests/live_speed.py --max-length 261120 --repeats 3 > build/context-bf16
 python3 tests/live_speed.py --answers --repeats 3 > build/answers-bf16.jsonl
 python3 tests/live_speed.py --answers --direct --repeats 3 > build/direct-bf16.jsonl
 ~~~
+
+Use `python3 scripts/benchmark_summary.py --check` to validate
+the published tables and README against the [aggregate records](3090-nvlink.json)
+offline. The commands above collect a separate run.
 
 The first command sends 45 requests. Omit `--max-length` for a shorter
 run through 16,384. The second sends six requests using the first two
@@ -77,6 +86,23 @@ the log reconciliation above, including the 16 priming requests in
 the first check. The client stops starting bursts after 105 seconds.
 A slower machine may need a longer reserved window and a higher
 deadline in [the client](../tests/live_throughput.py).
+
+### Sustained decode with adaptive drafts
+
+Run the [original sustained workload](BENCHMARKS.md#sustained-single-stream-decode)
+on the same warm, idle server. For an authenticated endpoint the
+baseline script reads `SGLANG_BENCH_KEY`. It sends one warmup, then
+48 serial native requests. Allow several minutes without other clients.
+
+~~~sh
+python3 scripts/baseline.py --port 5000 > build/sustained-bf16.jsonl
+~~~
+
+Require six suite rows and a final pair of medians. Omit `--historical`
+to generate 2,048 tokens per prompt. Timing starts after the update
+containing token 128. The script rejects prefix hits and retractions.
+It uses fresh cache salts and no fixed seed. Expect some run-to-run
+variation. Keep these rates separate from chat decode and burst timing.
 
 ## Accuracy checks on a running service
 
@@ -141,9 +167,12 @@ request built-in search.
 - `--reference` accepts JSON lines from an earlier isolated
   [context_http run](#context-and-verification-profiling) or a JSON
   array of those records. The example extracts the synthetic reference
-  from the December 31 compressed BF16 run. For the December 29 FP8 run
+  from the December 31 compressed BF16 run with adaptive drafts.
+  Match the draft policy and isolate requests for a seeded replay.
+  Switching to full drafts can change both the digest and MTP counters. For the December 29 FP8 run
   use `scripts/benchmark_summary.py --reference` and the matching FP8
-  checkpoint and profile.
+  checkpoint and [profile](DEPLOYMENT.md#measured-fp8-profile) with
+  full drafts, `presence_top = false` and `group_decode = false`.
   Different hardware, kernels or sampling defaults can change answers.
   The client compares the nine 1K, 8K and 16K cases,
   checking message digests, token counts and MTP counters. Tool IDs
@@ -261,6 +290,7 @@ build/sm86/check_protocol local.toml
 scripts/guarded.sh build/sm86/check_device
 scripts/guarded.sh build/sm86/check_resident local.toml --growth
 scripts/guarded.sh build/sm86/check_resident local.toml --inference
+scripts/guarded.sh build/sm86/check_resident local.toml --local-draft
 scripts/guarded.sh python3 tests/api.py build/sm86/cordite local.toml 128 0
 scripts/guarded.sh python3 tests/pressure.py build/sm86/cordite local.toml
 scripts/guarded.sh python3 tests/pressure.py build/sm86/cordite local.toml --overflow
@@ -268,8 +298,8 @@ scripts/guarded.sh python3 tests/pressure.py build/sm86/cordite local.toml --ove
 
 - CPU checks cover explicit and omitted output limits, pausing,
   resumption and cancellation in both pool sizes with two slots.
-- The resident check compares 189 full target vectors per precision
-  at widths six to eight after overlapping and disjoint moves, then
+- The resident check compares 315 full target vectors per precision
+  at widths two through eight after overlapping and disjoint moves, then
   compares a live BF16 crossing with a fresh E5M2 continuation.
 - The separate `--inference` run checks 13 synthetic prompts around
   sparse attention and prefill boundaries. It compares every FP32
@@ -277,6 +307,10 @@ scripts/guarded.sh python3 tests/pressure.py build/sm86/cordite local.toml --ove
   Then it checks 128 sampled IDs against target-only decoding with
   identical target draws. The latter comparison disables speculative
   rejection because that policy consumes different random draws.
+- With adaptive drafts enabled, `--inference` compares reduced proposal
+  IDs and cumulative probabilities against masking a full projection
+  in both KV layouts. `--local-draft` forces the layout without a middle
+  weight copy using host transport. Run these tests separately.
 - The HTTP test fills the active and waiting slots, checks HTTP 429
   and drops connections during queueing and active generation.
 - Both pressure tests check six active plus two queued 150K requests,

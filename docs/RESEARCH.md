@@ -16,9 +16,147 @@ and its execution paths. For current settings use the
 - [Optimization trials](#live-optimization-log--2026-12-28)
   and [earlier implementation history](#earlier-measurements-and-implementation-history)
 - [Lossless BF16 rows](#lossless-bf16-rows)
+- [Request-local draft vocabulary](#request-local-draft-vocabulary)
 - [Reasoning and token selection](#reasoning-and-token-selection)
 - [QAT revisions and AWQ](#comparing-checkpoint-revisions-in-cordite)
   and [the full QAT comparison](#qat-revisions-on-the-extended-sample)
+
+## Request-local draft vocabulary
+
+On December 31, 2026, we tested a [request-local policy](../src/draft_policy.hpp)
+on two NVLink-connected RTX 3090s using the QAT checkpoint with a fully
+warmed lossless BF16 engram cache. The
+[llamAmpere draft vocabulary map](https://github.com/JakeATX/llamAmpere/blob/3f583aa49d5732d8f2e59a181ef56a57169da31a/src/llama-mtp-vocab.h)
+and [copy controller](https://github.com/JakeATX/llamAmpere/blob/3f583aa49d5732d8f2e59a181ef56a57169da31a/common/speculative-copy-ctl.h)
+inspired two experiments. Cordite uses contiguous ranges of its own
+output weights for learned proposals and a separate, optional
+[history lookup](BENCHMARKS.md#copying-and-two-client-batching).
+The experiment adapted the idea of
+[SGLang's step controller](https://github.com/sgl-project/sglang/blob/c34c9b0ad152aaefb70412ef7394f8d7a11c7c26/python/sglang/srt/speculative/adaptive_spec_params.py)
+to proposal coverage. See [architecture](ARCHITECTURE.md#decode) for
+the retained IDs and [serving options](SERVING.md#decode-scheduling)
+for eligibility. Target projection and rejection correction stay intact.
+
+For each policy we ran the same eight synthetic tasks in direct and
+xhigh modes with seeds 73, 97 and 139. Each run generated 384 tokens
+with EOS ignored. Prompts had 1,024 tokens except for an 866-token
+edit. A warmup preceded each task and mode, and policy order varied
+within each seed. Direct runs already applied presence on the GPU.
+The instrumented scheduler measured pooled tokens per second after
+the first token. The workload included Python code, an edit, math, an
+inventory, English, Chinese and Japanese stories, and a language switch.
+
+| Draft policy | Direct | xhigh | Pooled | Same ID hash as full |
+|---|---:|---:|---:|---:|
+| Full | 231.6 | 254.5 | 242.5 | 48/48 |
+| 70K | 222.7 | 268.8 | 243.6 | 12/48 |
+| 103K | 238.2 | 272.0 | 254.0 | 27/48 |
+| Prompt only | 233.7 | 272.1 | 251.5 | 22/48 |
+| Adaptive | 241.9 | 271.6 | 255.9 | 19/48 |
+
+Adaptive won 43/48 pairs against full. Its 0.7% pooled lead over 103K
+is too small to recommend it for every workload. For direct English
+instructions asking for English, Chinese and code in sequence, the
+one-time decision reached 176.7 tokens/s and adaptive reached 217.8.
+Direct Chinese alone reached 169.3 with full, 141.1 with 70K and 169.5
+with adaptive. These are individual prompts and include forced output
+after any stop tokens.
+
+In a separate server trial (seed 77), a 66-token mixed-language
+prompt produced 512 direct output tokens. The scheduler used the
+70K, 103K and full heads for 94, 118 and 349 projections respectively.
+Adaptive reached 225.2 tok/s, full 220.6 and fixed 70K 168.6.
+This illustrates switching within one request. The size of the
+advantage over full needs more repetitions.
+
+**Why omitted IDs can still win.** At a fixed history let `p` be the
+target distribution after the requested sampling filters and `q` the
+actual filtered draft distribution. For a proposal `x`, accepting
+with probability `min(1, p(x)/q(x))` gives it unconditional mass
+`min(p(x), q(x))`. On rejection the sampler draws from the normalized
+positive part of `p − q`. That supplies the remaining target mass,
+including tokens with `q(x) = 0`. The same reasoning applies when
+the proposal puts all its mass on one copied token. This argument
+assumes the same target scores and sampling settings at that history.
+
+Changing the draft can consume different random draws. With
+`speculative_rejection=false` on both sides, all 36 paired hashes
+matched full across six tasks, two modes, three alternative heads
+or policies and 512 forced outputs per run (seed 127). In that control
+adaptive pooled 258.9 versus 243.6 for full. This tests fixed target
+draws, a separate question from answer quality under rejection sampling.
+
+### Longer prompts and replies
+
+We ran each case with seeds 211 and 271, warm prefixes and rejection
+sampling. The language tasks used 1,024 input and 1,024 forced output
+tokens. Python and writing used 100,352 input and 384 forced output
+tokens. Each cell pools decode after the first token in tokens/s.
+
+| Task | Mode | Full | 70K | 103K | Adaptive |
+|---|---|---:|---:|---:|---:|
+| Language switch | Direct | 240.6 | 195.3 | 236.3 | 257.1 |
+| Language switch | xhigh | 277.5 | 257.4 | 263.8 | 272.0 |
+| Chinese | Direct | 174.4 | 140.6 | 165.6 | 175.5 |
+| Chinese | xhigh | 193.4 | 171.6 | 195.7 | 200.7 |
+| Python at 100K | Direct | 269.9 | 279.6 | 300.5 | 287.7 |
+| Python at 100K | xhigh | 215.1 | 241.4 | 229.4 | 243.2 |
+| Story at 100K | Direct | 169.4 | 180.2 | 179.1 | 179.0 |
+| Story at 100K | xhigh | 194.2 | 216.5 | 204.8 | 212.7 |
+
+Adaptive beat full on 14 of 16 pairs and raised pooled decode from
+212.0 to 220.5 tokens/s. Full won on the mixed-language xhigh task.
+At 100K input, moving from full to adaptive saved about 88 ms on
+383 direct Python decode tokens. Reading the prompt from scratch took
+over ten seconds. Prefix reuse and answer length matter more to the
+user here than a small change in decode rate.
+
+### Integrated checks
+
+We also compared the original server with a build exposing all three
+draft heads. Each cell pools three Chat Completions requests using
+seeds 53–55, 1,024 input tokens, 384 generated tokens and normal stop
+handling. We disabled prefix reuse and warmed the full BF16 engram
+cache. The two builds ran in separate windows on the same system.
+Small differences can reflect timing noise.
+
+| Task | Mode | Original decode tok/s | GPU presence with full draft | GPU presence with adaptive draft |
+|---|---|---:|---:|---:|
+| Python LRU | Direct | 225.7 | 302.6 | 327.0 |
+| English story | Direct | 152.4 | 186.8 | 198.1 |
+| Python LRU | xhigh | 248.1 | 248.1 | 260.0 |
+| English story | xhigh | 225.7 | 223.6 | 241.6 |
+
+With full drafts all 21 serial cases matched their original normalized
+message hashes, including sampling overrides and a client tool call.
+All 12 adaptive hashes in the table changed with rejection enabled.
+In two eight-way bursts using fixed target draws, all 16 messages
+matched isolated runs.
+
+A follow-up build made adaptive the default and added the local
+projection layout for systems without room for the extra weights or
+without NVLink. Tests used a 128 MiB BF16 host cache. The balanced and
+forced local projections both matched CPU masking of full projection
+scores, including candidate IDs and cumulative probabilities. Across
+both KV layouts, 630 independent target vectors matched serial output
+byte for byte at widths two through eight. An eight-slot API test
+checked default selection, per-request overrides and full-score
+fallbacks. A two-slot server started with reduced heads disabled
+kept full drafts. In a three-prompt CLI batch all 384 output IDs
+matched between adaptive and full drafts with fixed target draws.
+The local projection layout has no separate throughput measurement.
+
+The [aggregate data](3090-nvlink.json) under `draft_trials_2026_12_31`
+include per-seed decode durations and which policy hashes matched
+full in the three scheduler trials, plus per-request rates for the
+integrated comparison. The `small` and `wide` keys mean 70K and 103K.
+
+The [warm BF16 rerun](BENCHMARKS.md#live-bf16-throughput) measures
+the default-on build on the published context, answer and concurrency
+workloads. The [copying and batching trials](BENCHMARKS.md#copying-and-two-client-batching)
+explain why those options are separate. Compare the same workloads
+when evaluating a change. The 384-token Python example here uses a
+different prompt and output budget from the README context sweep.
 
 ## Reasoning and token selection
 

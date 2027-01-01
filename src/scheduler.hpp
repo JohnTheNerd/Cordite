@@ -54,6 +54,8 @@ struct Stats {
     std::atomic<uint64_t> prompt = 0, prefilled = 0, decoded = 0, finished = 0;
     std::atomic<uint64_t> prefill_ns = 0, decode_ns = 0, first_tokens = 0, ttft_ns = 0;
     std::atomic<uint64_t> rounds = 0, proposed = 0, accepted = 0;
+    std::atomic<uint64_t> draft_small_calls = 0, draft_wide_calls = 0, draft_full_calls = 0;
+    std::atomic<uint64_t> copy_rounds = 0;
     std::atomic<uint64_t> host_hits = 0, host_misses = 0;
     std::atomic<uint64_t> prefill_reads = 0, uring_reads = 0;
     std::atomic<uint64_t> staged_tokens = 0, reused_rows = 0, early_rows = 0;

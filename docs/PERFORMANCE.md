@@ -27,7 +27,7 @@ long-context allocation for speed while requests are short. At long
 context, give that space back to KV. The [live run](BENCHMARKS.md#live-bf16-throughput)
 shows the combination in service through 261,120 input tokens.
 
-The catalog groups 68 optimizations by execution stage, including options
+The catalog groups 74 optimizations by execution stage, including options
 for other memory budgets. Each bullet describes a specific execution
 choice. Where we measured it, the link gives the workload, control
 and scope. Some numbers describe the combined path. Kernel times,
@@ -98,15 +98,20 @@ Entries without figures have no isolated measurement here.
 - **Fuse router and shared-expert work.** Use specialized [small-batch kernels](../src/tensor/decode.cuh) for the repacked gate, up and down weights.
 - **Share mixer loads.** Reuse each weight across four independent accumulators in the eight-row graph.
 - **Group routes across eight streams.** Bucket 64 selections by expert and process up to four rows per job. In an [earlier BF16 comparison](BENCHMARKS.md#eight-streams-compared-with-sglang), common decode rose **11.6% on code** and **4.7% on mixed prompts**, with a 0.2% drop on writing.
+- **Group independent decoders at intermediate widths.** With `group_decode`, share expert reads across four to seven rows. A [six-client trial](BENCHMARKS.md#copying-and-two-client-batching) improved aggregate direct decode from **503.1 to 537.0 tok/s**.
 - **Group repeated experts during MTP verification.** Share reads across two to five causal positions. [Fixed-history rounds](BENCHMARKS.md#isolating-speculative-work) took **3.92% less time** at the median across three lengths.
 - **Precompute the static part of draft embeddings.** Split original and projected tables across NVLink peers and borrow startup scratch. The same fixed-history test measured **0.84% lower round latency**.
 - **Adapt speculation to acceptance.** Adjust draft depth from one to four and stop early on low confidence. Verify the proposed chain and its successor in one target pass.
+- **Adapt draft coverage during generation.** Start from the last 64 prompt IDs. Every eight committed positions, revisit the choice of 70K, 103K or full using the target probability mass outside each reduced vocabulary. A [48-pair sweep](RESEARCH.md#request-local-draft-vocabulary) lifted pooled decode from **242.5 to 255.9 tok/s** over full drafts.
+- **Balance reduced projections across GPUs.** On NVLink peers with room, [copy selected weight rows](ARCHITECTURE.md#decode) to GPU 1 at startup. The fallback uses the original local rows. Both layouts passed candidate and probability checks. Only the balanced layout has speed measurements.
+- **Copy from the request history.** Opt in to [verified copying](BENCHMARKS.md#copying-and-two-client-batching) before the learned draft. A near-verbatim Python edit rose from **421.5 to 469.4 tok/s** with adaptive drafts. Fresh prose may have no matches.
 - **Draft from repeated input.** Optional [prompt lookup](SERVING.md#decode-scheduling) proposes matching continuations from the prompt. The target still checks the proposed tokens.
 - **Commit only accepted state.** Retain the matching hidden state, select rollback buffers for convolution and recurrent state, and overwrite rejected KV later. Rejection sampling corrects the distribution on a miss.
 - **Read rollback state in place.** In short KV, feed the selected slot directly to convolution and DeltaNet on the next step. An [earlier implementation](RESEARCH.md#tracking-the-remaining-decode-cost) copied about **31 MiB per rank** after a rejected suffix.
 - **Share rollback buffers at long context.** The [eight-slot long layout](ARCHITECTURE.md#queueing-and-reuse) keeps eight live states and shares four temporary rollback states across serial verifications. Each lane retains one saved prefix. Partial acceptance can require a copy.
 - **Publish down-projection results directly.** Peer writes move FP32 expert partials and BF16 activations. In an [incremental decode comparison](RESEARCH.md#tracking-the-remaining-decode-cost), direct expert publication moved Python from 299.6 to 303.4 tok/s.
 - **Transfer compact exact candidates.** Sort vocabulary tiles on the GPU and merge top candidates on the CPU. Eligible rows transfer **62,464 instead of 993,280 bytes** per position. Fall back to full scores when sampling or constraints require them.
+- **Apply presence before candidate selection.** Subtract the FP32 penalty on the GPU so eligible direct requests can keep compact transfers. With full drafts, [Python decode](RESEARCH.md#integrated-checks) rose from **225.7 to 302.6 tok/s** and writing from **152.4 to 186.8**.
 - **Parallelize verification mixers.** Give each position a warp on the same weight row. [Isolated round latency](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing) fell **2.49% at 8K**.
 - **Keep index queries in registers.** Interleave four head reductions and align nearby blocks on the same keys. Round latency fell **6.06% at 261,120 tokens** in that sweep.
 - **Batch exact selector reads.** Load eight stripes before histogram updates. Round latency fell **2.48% at 261,120** but rose 0.47% at 16K. Together the three kernels lifted [pooled HTTP decode](BENCHMARKS.md#sampled-throughput-with-three-kernel-changes) **12.2% at 261,120** in the FP8 comparison. Prefill fell 0.5% there.
@@ -117,7 +122,8 @@ Entries without figures have no isolated measurement here.
 - **Repair just the last draft group on append.** Reuse the prior terminal checkpoint and rebuild the affected draft index and KV. In one [16K plus one token comparison](BENCHMARKS.md#automatic-prefix-reuse), first-token latency fell from **790.40 to 15.15 ms**.
 - **Reuse the loaded model for CLI batches.** Keep weights and graphs across prompts and optionally split a graph to capture an interior checkpoint.
 - **Match graphs to ready decoders.** Six and seven ready requests each need one graph replay. An [earlier paired test](BENCHMARKS.md#independent-decode-graphs) measured **46.0% and 34.9%** higher common decode respectively. Separate launches showed substantial variability.
-- **Switch from MTP to batched decode.** Interleave prompt tiles with decode. Cap speculative depth at two for multiple active jobs and use a target-only graph with three to eight ready decoders. The [live width sweep](BENCHMARKS.md#when-does-mtp-switch-off) reached **676.9 tokens/s** at eight clients.
+- **Switch from MTP to batched decode.** Interleave prompt tiles with decode. Cap speculative depth at two for multiple active jobs and use a target-only graph with three to eight ready decoders. The [live width sweep](BENCHMARKS.md#when-does-mtp-switch-off) reached **655.6 tokens/s** at eight clients.
+- **Batch a pair of ready decoders.** The optional [two-client graph](BENCHMARKS.md#copying-and-two-client-batching) trades speculation for shared reads. It helped code and prose but slowed predictable inventory generation.
 - **Recover capacity under pressure.** Pause an admitted history, keep its token and sampler state, then reconstruct it when space returns. An [eight-client capacity test](BENCHMARKS.md#shared-context-under-load) finished all requests at 1,048,544 aggregate input tokens with one pause and 139,264 replayed tokens.
 
 ## Profile switches
@@ -149,6 +155,9 @@ arguments uses automatic sizing instead.
 | `pool_only` | Off | Off | On |
 | `prepare_prefill`, `shard_draft`, `group_verify` | Off | On | On |
 | `stripe_mix`, `scan_index`, `batch_select` | Off | On | On |
+| `group_decode`, `presence_top` | On | On | Off |
+| `draft_vocab` | Adaptive | Adaptive | Full |
+| `batch_pair`, request `history_copy` | Off | Off | Off |
 | `direct_top` | Off | Off | Off |
 | Vision and long KV | Off | On | On |
 | Default chat reasoning | Off | xhigh | xhigh |
@@ -301,7 +310,8 @@ weight load across four independent accumulators.
 
 For eight independent decoders, [grouped experts](../src/tensor/grouped.cuh)
 collect 64 routes and evaluate up to four rows per job on the owner.
-The job list borrows gate/up scratch. Results return to the original
+With `group_decode` the same grouping applies at widths four through
+seven. The job list borrows gate/up scratch. Results return to the original
 token and route slots. With `group_verify`, the same approach handles
 two to five positions in one causal verification. See the
 [isolated cost breakdown](DECODE_PROFILE.md#separating-the-changes).
@@ -324,12 +334,17 @@ measure all three together.
   uses 128-round windows. The depth can range from one to four.
   Confidence stopping and [prompt lookup](SERVING.md#decode-scheduling)
   can avoid later draft launches. The target verifies each proposal.
-- **Transfer fewer scores.** Both ranks compute their full vocabulary
+- **Choose draft coverage.** Adaptive [draft heads](ARCHITECTURE.md#decode)
+  reduce projection work on eligible proposals. A higher rejection rate
+  can outweigh this saving. Measure by language and task and keep the
+  full draft when comparing seeded outputs with earlier runs.
+- **Transfer fewer scores.** Both ranks compute their full target vocabulary
   halves. Eligible steps use a block radix sort to return 32 candidates per
   1,024-entry tile. The [host merge](../src/model.cpp) consumes enough
   heads for the requested top-k. Across both GPUs this transfers
   62,464 bytes per position in place of 993,280 bytes of FP32 logits.
-  Penalties, larger sampled k, constrained steps and mixed batches
+  Presence alone can run before sorting. Other penalties, larger
+  sampled k, constrained steps and mixed batches
   can require full scores. The output vocabulary
   is unchanged. See [shortlist checks](BENCHMARKS.md#isolating-speculative-work).
 - **Commit accepted work.** Verification evaluates the proposed chain
@@ -369,11 +384,15 @@ graph partition whether prefix reuse is enabled or disabled.
 ## Scheduling
 
 One scheduler owns both devices. It interleaves prefill chunks with
-ready decoders. One or two ready streams run individually. With more
+ready decoders. By default one or two ready streams run individually. With more
 than one active job the speculative path uses at most two proposals.
 Three through eight ready streams share a target-only graph of the
 matching width. Joining a wider batch turns off speculation for the
 rest of that stream. The [live width sweep](BENCHMARKS.md#when-does-mtp-switch-off) checks both throughput and draft counts. Mixed batches use full logits if any row needs them.
+
+With `batch_pair = true` the threshold drops to two ready streams.
+See [copying and two-client batching](BENCHMARKS.md#copying-and-two-client-batching) for the workloads that benefit
+and the cost of giving up speculation.
 
 Under [capacity pressure](BENCHMARKS.md#shared-context-under-load),
 the scheduler can pause a stream, release its span and rebuild it later

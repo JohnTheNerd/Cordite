@@ -1,4 +1,5 @@
 #include "scheduler.hpp"
+#include "draft_policy.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -36,7 +37,7 @@ static void check_widths(Resident &gpu) {
         for (auto v : control[i])
             require(std::isfinite(v), "Nonfinite serial logit");
     }
-    for (int width : {6, 7, 8}) {
+    for (int width : {2, 3, 4, 5, 6, 7, 8}) {
         auto batch = std::span(rows).first(width);
         for (auto &x : batch)
             gpu.checkpoint(x.slot, -1, false);
@@ -56,7 +57,7 @@ static void check_widths(Resident &gpu) {
                                      vocab * sizeof(float)), "Batched target logit mismatch");
         }
     }
-    std::cout << "Matched all 189 target vectors after KV moves at widths 6 through 8" << std::endl;
+    std::cout << "Matched all 315 target vectors after KV moves at widths 2 through 8" << std::endl;
 }
 // Hold the target history fixed while replaying checkpoints on both sides of
 // the sparse attention budget and the largest prefill graph. Then exercise
@@ -129,13 +130,113 @@ static void check_inference(Scheduler &server, const Tokenizer &tok) {
         std::cout << "prompt=" << n << " matched rows=" << steps << " draws=" << direct.size() << std::endl;
     }
 }
+// Compare the complete generated stream to CPU presence penalties with the
+// same rejection sampler, RNG, causal history and prefix checkpoints.
+static void check_presence(Scheduler &server, const Tokenizer &tok) {
+    auto text = tok.encode("Write the same two sentences again in French and English.\n");
+    std::vector<int> prompt;
+    while (prompt.size() < 2049)
+        prompt.insert(prompt.end(), text.begin(), text.end());
+    prompt.resize(2049);
+    for (int mode = 0; mode < 5; ++mode) {
+        auto run = [&](bool control) {
+            auto job = std::make_shared<Job>();
+            job->prompt = prompt;
+            job->salt = "presence";
+            job->count = 192;
+            job->ignore_eos = true;
+            auto &s = job->sampling;
+            s = Sampling::qwen(false);
+            // Isolate the penalty implementation from proposal changes.
+            s.draft_vocab = DraftVocab::full;
+            s.seed = 97 + mode;
+            s.depth = 0;
+            s.staged = true;
+            s.rejection = mode != 3;
+            if (mode == 1)
+                s.presence = -.75f;
+            if (mode == 2)
+                s.temperature = 0;
+            if (mode == 4) {
+                s.top_k = 32;
+                s.min_p = .05f;
+            }
+            // An inert tool callback keeps the original full-logit route.
+            if (control)
+                job->tool_step = [](int) { return std::vector<int>{}; };
+            auto rounds = server.stats.rounds.load();
+            require(server.submit(job), "Presence admission");
+            auto ids = collect(job);
+            require(int(ids.size()) == job->count && server.stats.rounds > rounds,
+                    "Incomplete speculative presence test");
+            return ids;
+        };
+        auto cpu = run(true);
+        require(cpu == run(false), "GPU presence changed seeded output");
+    }
+    std::cout << "Matched 960 seeded draws with GPU presence" << std::endl;
+}
+// Compare the filtered proposal law against full BF16 projection followed
+// by CPU masking. Reuse the same target hidden state for every draft.
+static void check_heads(Resident &gpu) {
+    std::array<int, 2> ids{1234, 21};
+    Input x{0, 0, 0, 0, ids.data(), 2, {}, {}};
+    PresenceMask mask{};
+    for (int id = 0; id < vocab; id += 3)
+        mask.add(id);
+    auto prefs = Sampling::qwen(true);
+    prefs.top_k = keep;
+    for (int token : {0, 65535, 98304, vocab / 2 - 1, vocab / 2, vocab - 1}) {
+        ids[1] = token;
+        x.compact = false;
+        x.presence = nullptr;
+        gpu.checkpoint(0, -1, false);
+        gpu.run(Pass::decode, {&x, 1});
+        gpu.stash(0, 0);
+        auto raw = gpu.run(Pass::draft, {&x, 1}, 8);
+        std::vector<float> all(raw, raw + vocab);
+        for (int width : {draft_small, draft_wide}) {
+            x.draft_head = width == draft_small ? DraftVocab::small : DraftVocab::wide;
+            x.compact = true;
+            for (float penalty : {0.f, 1.5f, -.7f}) {
+                if (penalty && !gpu.supports_presence())
+                    continue;
+                mask.amount = penalty;
+                x.presence = penalty ? &mask : nullptr;
+                auto scores = all;
+                for (int id = 0; id < vocab; ++id) {
+                    if (id >= 2 * width && !DraftPolicy::tail(id))
+                        scores[id] = -1.e30f;
+                    else if (id % 3 == 0)
+                        scores[id] -= penalty;
+                }
+                auto ref = distribution(scores, prefs);
+                auto result = merge_tiles(gpu.run(Pass::draft, {&x, 1}, 8), prefs);
+                require(result.ids == ref.ids && result.cdf == ref.cdf, "Draft head mismatch");
+            }
+        }
+    }
+    std::cout << "Matched compact proposal distributions" << std::endl;
+}
 int main(int argc, char **argv) {
     auto cfg = toml::parse_file(argc > 1 ? argv[1] : "local.toml");
     auto dir = cfg["model"].value<std::string>().value();
     Catalog primary(dir);
     Model m(primary, true);
+    bool local_draft = argc == 3 && std::string(argv[2]) == "--local-draft";
+    if (local_draft) {
+        cfg.insert_or_assign("engram_stage", false);
+        cfg.insert_or_assign("engram_prefetch", false);
+    }
     auto table = Engrams::from_config(primary, cfg, 128);
     Tokenizer tok(dir);
+    if (local_draft) {
+        ExecutionOptions options;
+        options.presence_top = options.reduced_draft = true;
+        auto gpu = resident(m, table, 2, true, false, 0, false, false, options);
+        check_heads(*gpu);
+        return 0;
+    }
     if (argc == 3 && std::string(argv[2]) == "--inference") {
         auto flag = [&](const char *key) { return cfg["server"][key].value_or(false); };
         ExecutionOptions options{flag("group_verify"), flag("shard_draft"), flag("prepare_prefill"),
@@ -143,10 +244,24 @@ int main(int argc, char **argv) {
         options.stripe_mix = flag("stripe_mix");
         options.scan_index = flag("scan_index");
         options.batch_select = flag("batch_select");
+        options.presence_top = cfg["server"]["presence_top"].value_or(true);
+        options.group_decode = cfg["server"]["group_decode"].value_or(true);
+        options.reduced_draft = parse_draft_vocab(cfg["server"]["draft_vocab"].value_or("adaptive")) !=
+                                DraftVocab::full;
         auto gpu = resident(m, table, 8, false, true, 0, false, true, options);
         require(gpu->tensor_rows() == 8192, "Expected full prefill graphs");
+        if (options.reduced_draft) {
+            check_heads(*gpu);
+            check_widths(*gpu);
+            gpu->tier(true);
+            check_heads(*gpu);
+            check_widths(*gpu);
+            gpu->tier(false);
+        }
         Scheduler server(*gpu, 8, true, &table.cache);
         check_inference(server, tok);
+        if (options.presence_top)
+            check_presence(server, tok);
         return 0;
     }
     bool sharded = argc > 2 && std::string(argv[2]) == "--shard-hot";

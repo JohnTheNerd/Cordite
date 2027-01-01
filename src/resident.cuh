@@ -102,6 +102,8 @@ class GraphRuntime final : public Resident {
                 ranks[i].peer_block = ranks[1 - i].w->block + i * 1024;
             }
         upload(model, ranks);
+        if (options.reduced_draft)
+            prepare_draft(ranks, can_shard, options.vision_on_second);
         embeddings(can_shard && options.shard_draft);
         if (hot_mib == device_hot && extended && prefetch.shard)
             prefetch.map(table);
@@ -111,6 +113,9 @@ class GraphRuntime final : public Resident {
 #include "pack_runtime.cuh"
 #endif
     bool supports_shortlists() const override { return true; }
+    bool supports_reduced_draft() const override { return ranks[0].options.reduced_draft; }
+    bool batch_pair() const override { return ranks[0].options.batch_pair; }
+    bool supports_presence() const override { return ranks[0].options.presence_top; }
     void maintain_hot(bool idle) override { prefetch.maintain(idle); }
     void prefetch_prompt(const int *tokens, int pos, int count) override {
         if (table.options.prefetch)
@@ -164,6 +169,20 @@ class GraphRuntime final : public Resident {
                 replay->capture(model, mode);
             }
         }
+        capture_drafts();
+    }
+    // Both callers finish the normal capture loop in compact mode.
+    void capture_drafts() {
+        if (!ranks[0].options.reduced_draft)
+            return;
+        for (int mode : {Replay::small_draft, Replay::wide_draft}) {
+            CUDA(cudaSetDevice(0));
+            if (replay->graphs[mode]) {
+                CUDA(cudaGraphExecDestroy(replay->graphs[mode]));
+                replay->graphs[mode] = nullptr;
+            }
+            replay->capture(model, mode);
+        }
     }
     int tensor_rows() const override { return plan ? plan->width : 0; }
     void tier(bool extended) override {
@@ -214,6 +233,7 @@ class GraphRuntime final : public Resident {
             for (int n = 2; n <= slot_limit(); n++)
                 replay->capture(model, offset + Replay::multi + n);
         }
+        capture_drafts();
     }
     int slot_limit() const { return slots; }
     bool shared_rollback() const override { return ranks[0].state_stride == 1; }
@@ -345,6 +365,9 @@ class GraphRuntime final : public Resident {
                                           : Replay::multi + n;
         if (pass != Pass::prefill && rows[0].compact)
             mode += Replay::fast;
+        if (draft && rows[0].compact && ranks[0].options.reduced_draft) {
+            mode = Replay::proposal(rows[0].draft_head, mode);
+        }
         require(n >= 1 && n <= chunk_rows && (pass != Pass::decode || n <= slot_limit()) &&
                     mode >= 0 && mode < int(std::size(replay->graphs)) &&
                     replay->graphs[mode],
@@ -364,6 +387,15 @@ class GraphRuntime final : public Resident {
                           source,     x.state, x.slot * ranks[0].state_stride,
                           x.base,     x.rope,  x.group,
                           x.visual};
+            if (pass != Pass::prefill && rows.front().compact && supports_presence()) {
+                if (x.presence) {
+                    // Draft inputs are one token behind verification inputs.
+                    // Each row sees only its own hypothetical committed prefix.
+                    int end = pos + int(draft);
+                    require(end < x.length && x.proposals <= end + 1, "Invalid proposal history");
+                    in.penalty(i, *x.presence, x.ids + end + 1 - x.proposals, x.proposals);
+                }
+            }
             if (hot.device)
                 in.step[i].history(x.ids, pos);
             if (shared_rollback()) {

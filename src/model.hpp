@@ -290,11 +290,16 @@ struct BatchItem {
     int cached = 0;
 };
 
+enum class DraftVocab { full, small, wide, prompt, adaptive };
+const char *draft_vocab_name(DraftVocab mode);
+DraftVocab parse_draft_vocab(const std::string &name);
 struct Sampling {
     float temperature = 0, top_p = 0.95f;
     int top_k = 20;
     uint64_t seed = 0;
     bool rejection = false, benchmark = false, staged = false, lookup = false;
+    DraftVocab draft_vocab = DraftVocab::adaptive;
+    bool history_copy = false;
     int depth = 3; // Zero selects the request-local policy.
     bool tensor_core = false;
     bool long_kv = false;

@@ -13,18 +13,21 @@ See the [optimization catalog](docs/PERFORMANCE.md#optimization-catalog) for the
 |---|---|---|
 | Run without a Python serving stack | C++20, CUDA and ahead-of-time SM86 kernels with packed INT4/INT5 experts | [Build and checkpoints](README.md#build) |
 | Fit the engram table on smaller hosts | Use a bounded disk-backed cache or the full lossless BF16 table in RAM. Optional FP8 and GPU caching use different paths | [Cache comparison](docs/BENCHMARKS.md#lossless-bf16-cache) |
-| Serve multiple conversations | Up to eight active requests share context. Three or more ready decoders use a batched target graph | [Throughput by client count](docs/BENCHMARKS.md#when-does-mtp-switch-off) · [Shared context](docs/BENCHMARKS.md#shared-context-under-load) |
+| Serve multiple conversations | Up to eight active requests share context. The default scheduler batches three or more ready decoders | [Throughput by client count](docs/BENCHMARKS.md#when-does-mtp-switch-off) · [Shared context](docs/BENCHMARKS.md#shared-context-under-load) |
 | Preserve long input capacity | Long KV can switch the shared pool from BF16 to E5M2 | [Full-window retrieval](docs/BENCHMARKS.md#full-window-retrieval) |
-| Speed up sampled generation | The target verifies multi-token proposals. The gain varies with acceptance and batch size | [Decode profile](docs/DECODE_PROFILE.md) |
+| Speed up sampled generation | Adaptive coverage and depth reduce proposal work. The target keeps its full vocabulary. GPU presence penalties preserve compact transfers for eligible direct requests | [Paired trials](docs/RESEARCH.md#request-local-draft-vocabulary) · [Decode profile](docs/DECODE_PROFILE.md) |
 | Work with existing clients | Text, images, tool calls and streaming through a documented set of API routes | [Supported behavior](docs/SERVING.md#behavior-at-a-glance) |
 
 ## How to judge a change
 
-The original sustained decode targets were 200 tokens/s for writing
-and 300 for code. An [earlier three-pass run](docs/BENCHMARKS.md#sustained-single-stream-decode)
-reached 202.79 and 291.64 respectively. The [live BF16 tests](docs/BENCHMARKS.md#live-bf16-throughput)
-measure xhigh generation with reasoning and normal stop conditions.
-Use the original 2,048-token workload to evaluate those two targets.
+The [sustained decode test](docs/BENCHMARKS.md#sustained-single-stream-decode)
+uses raw completions with 2,048 forced tokens per request. The
+adaptive BF16 build reached **233.36 tokens/s for writing** and
+**348.59 for code** at the median across three passes, clearing
+the original targets of 200 and 300. The earlier run reached 202.79
+and 291.64. Use [normal chat timing](docs/BENCHMARKS.md#longer-reply-checks)
+to assess completion time and [multi-client throughput](docs/BENCHMARKS.md#eight-clients-on-the-live-bf16-service)
+to assess concurrent load. The nine-burst rate fell 5.0% in the rerun.
 
 1. **Check correctness first.** Compare token IDs, packed weights, row
    addresses, cache behavior and rollback. Test changes to floating-point

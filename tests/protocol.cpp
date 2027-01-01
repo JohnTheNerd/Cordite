@@ -313,6 +313,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     check_tool_syntax(tok);
+    require(api.handle("GET /server_info", {}, stream).at("draft_vocab") == "adaptive",
+            "Default draft vocabulary");
     require(api.handle("GET /server_info", {}, stream).at("engram_format") == "bf16",
             "Default engram format");
     settings.fp8_engrams = true;
@@ -353,6 +355,34 @@ int main(int argc, char **argv) {
                     metrics.find("cordite_generated_tokens_total 10\n") != std::string::npos &&
                     metrics.find("cordite_decode_tokens_total 0\n") != std::string::npos,
                 "Cache accounting or first-token counts");
+    }
+    for (auto mode : {"full", "adaptive", "103k", "70k", "prompt", "invalid"}) {
+        Json request = {{"input_ids", {1, 2}},
+                        {"sampling_params", {{"draft_vocab", mode}, {"max_new_tokens", 1}}}};
+        for (bool enabled : {false, true}) {
+            settings.draft_vocab = enabled ? DraftVocab::adaptive : DraftVocab::full;
+            bool ok = false;
+            try {
+                api.handle("POST /generate", request, stream);
+                ok = true;
+            } catch (const RequestError &e) {
+                require(e.kind == RequestError::sampling, "Unexpected draft mode error");
+            }
+            require(ok == (std::string(mode) == "full" ||
+                           (enabled && std::string(mode) != "invalid")), "Draft mode validation");
+        }
+    }
+    settings.draft_vocab = DraftVocab::adaptive;
+
+    {
+        Json params = {{"max_new_tokens", 1}, {"history_copy", true}, {"prompt_lookup", true}};
+        bool rejected = false;
+        try {
+            api.handle("POST /generate", {{"input_ids", {1, 2}}, {"sampling_params", params}}, stream);
+        } catch (const RequestError &e) {
+            rejected = e.kind == RequestError::sampling;
+        }
+        require(rejected, "Conflicting copy policies");
     }
     int searches = 0;
     api.search = [&](const std::string &q) {

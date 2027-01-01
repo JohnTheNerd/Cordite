@@ -1,4 +1,5 @@
 #include "scheduler.hpp"
+#include "draft_policy.hpp"
 #include "service.hpp"
 #include "chat.hpp"
 #include "tools.hpp"
@@ -352,6 +353,124 @@ static void check_masked_decode() {
                 "Expected full logits and partial speculative acceptance");
     }
 }
+// Exercise slot reuse, proposal suffixes and fallback eligibility without a
+// GPU. Repeated IDs straddle rank boundaries and include the last partial tile.
+static void check_presence_dispatch() {
+    struct Device : Resident {
+        bool active = false;
+        int drafts = 0, verified = 0;
+        std::vector<float> scores = std::vector<float>(5 * vocab);
+        bool supports_shortlists() const override { return true; }
+        bool supports_presence() const override { return true; }
+        bool supports_reduced_draft() const override { return true; }
+        void tier(bool) override {}
+        void checkpoint(int, int, bool) override {}
+        void stash(int, int) override {}
+        int token(int pos) const {
+            constexpr int ids[] = {0, vocab / 2, vocab / 2 - 1, vocab - 1, vocab / 2, 0};
+            return ids[pos % 6];
+        }
+        const float *run(Pass pass, std::span<const Input> rows, int) override {
+            require(pass != Pass::prefill, "Unexpected one-token prefill");
+            for (int i = 0; i < int(rows.size()); ++i) {
+                const auto &x = rows[i];
+                int pos = x.pos + int(pass == Pass::draft);
+                require(x.compact == active && bool(x.presence) == active, "Wrong presence path");
+                auto out = scores.data() + i * vocab;
+                if (active) {
+                    if (pass == Pass::draft)
+                        ++drafts;
+                    if (pass == Pass::verify) {
+                        ++verified;
+                        require(x.proposals == i, "Wrong target prefix");
+                    }
+                    PresenceMask expected{};
+                    for (int j = 0; j < pos - x.proposals; ++j)
+                        expected.add(token(j));
+                    require(x.presence->amount == 1.5f &&
+                                !std::memcmp(x.presence->bits, expected.bits, sizeof(expected.bits)),
+                            "Prompt, speculative suffix or previous slot leaked into presence");
+                    for (int j = 0; j < x.proposals; ++j)
+                        require(x.ids[pos - j] == token(pos - j - 1), "Wrong draft suffix");
+                    for (int t = 0; t < 2 * tiles; ++t) {
+                        Candidate c{t ? -100.f : 100.f, t ? 5000 + t : token(pos)};
+                        std::memcpy(out + t * keep * 2, &c, sizeof(c));
+                    }
+                } else {
+                    std::fill_n(out, vocab, -100.f);
+                    out[token(pos)] = 100.f;
+                }
+            }
+            return scores.data();
+        }
+    } gpu;
+    Scheduler server(gpu, 1, false);
+    for (int mode : {0, 1, 2, 3, 4, 5, 6, 7, 0}) {
+        auto j = std::make_shared<Job>();
+        j->prompt = {111};
+        j->ignore_eos = true;
+        j->sampling = Sampling::qwen(false);
+        j->sampling.top_k = 1;
+        j->sampling.rejection = true;
+        gpu.active = !mode || mode >= 6;
+        auto copies = server.stats.copy_rounds.load();
+        auto small = server.stats.draft_small_calls.load();
+        if (!mode)
+            j->sampling.draft_vocab = DraftVocab::full;
+        j->sampling.history_copy = mode == 6;
+        j->count = 48;
+        if (mode == 1)
+            j->sampling.frequency = .25f;
+        if (mode == 2)
+            j->sampling.repetition = 1.125f;
+        if (mode == 3)
+            j->sampling.top_k = 33;
+        if (mode == 4)
+            j->tool_step = [](int) { return std::vector<int>{}; };
+        if (mode == 5)
+            j->constrain = [](auto &, int) {};
+        require(server.submit(j), "Presence test admission");
+        int count = 0;
+        for (;;) {
+            int id = j->read();
+            if (id == -1)
+                break;
+            if (id >= 0)
+                require(id == gpu.token(count++), "Unexpected committed ID");
+        }
+        require(!j->failed && count == j->count, "Presence test failed");
+        require((server.stats.copy_rounds > copies) == (mode == 6), "Wrong copy dispatch");
+        require((server.stats.draft_small_calls > small) == (mode >= 6), "Wrong draft dispatch");
+    }
+    require(gpu.drafts && gpu.verified, "Missing speculative presence coverage");
+}
+static void check_draft_policy() {
+    require(Sampling::qwen(false).draft_vocab == DraftVocab::adaptive &&
+                Sampling::qwen(true).draft_vocab == DraftVocab::adaptive, "Default draft policy");
+    for (auto mode : {DraftVocab::full, DraftVocab::small, DraftVocab::wide, DraftVocab::prompt,
+                      DraftVocab::adaptive})
+        require(parse_draft_vocab(draft_vocab_name(mode)) == mode, "Draft vocabulary round trip");
+    DraftPolicy a, b;
+    a.start({1, 2}, DraftVocab::full);
+    require(a.head == DraftVocab::full, "Ignored full vocabulary override");
+    a.start(std::vector<int>(64, 100000));
+    b.start(std::vector<int>(64, 70000));
+    require(a.head == DraftVocab::full && b.head == DraftVocab::wide, "Prompt coverage");
+    a.start({1, 2, eos, vocab - 1, vocab / 2 - draft_tail});
+    require(a.head == DraftVocab::small && !a.count, "Slot reuse or tail IDs");
+    Distribution mixed{{2, 65536, 98304}, {.75, .99, 1.}};
+    for (int i = 0; i < 7; ++i)
+        a.observe(mixed);
+    require(a.head == DraftVocab::small, "Changed within the update interval");
+    a.observe(mixed);
+    require(a.head == DraftVocab::wide, "Ignored mass in the middle band");
+    for (int i = 0; i < 8; ++i)
+        a.observe({{100001}, {1.}});
+    require(a.head == DraftVocab::full && b.head == DraftVocab::wide, "Shared draft policy");
+    for (int i = 0; i < 128; ++i)
+        a.observe({{eos, 42}, {1., 2.}});
+    require(a.head == DraftVocab::small && b.count == 0, "Failed to shrink or leaked history");
+}
 static void check_tool_schema() {
     auto schema = Json::parse(R"({
       "type":"object","additionalProperties":false,"required":["results","limit","unit"],
@@ -531,6 +650,8 @@ int main() {
     check_tool_schema();
     check_sampler();
     check_masked_decode();
+    check_presence_dispatch();
+    check_draft_policy();
     check_chat_reuse();
     for (bool extended : {false, true}) {
         check_pressure(false, extended);

@@ -58,6 +58,8 @@ int main() try {
     require(cfg["engram_stage"].value_or(false) && cfg["engram_prefetch"].value_or(false) &&
                 cfg["server"]["shard_draft"].value_or(false) &&
                 Engrams::use_compression(cfg, 27136, true) && !cfg["engrams"], "Combined BF16 profile");
+    require(cfg["server"]["draft_vocab"].value<std::string>() == "adaptive" &&
+                cfg["server"]["group_decode"].value_or(false), "Automatic MTP defaults");
     auto packed = profile("qat", "", fp8, gpu, true, {8, 0}, 19532, device_hot);
     require(!packed["engram_io"] && packed["server"]["hot_mib"].value<std::string>() == "device" &&
                 !Engrams::use_compression(packed, 27136, true), "Packed profile");
@@ -69,6 +71,8 @@ int main() try {
     cfg = profile("qat", "original", bf16, gpu, true, {2, 0}, n, 0);
     require(!cfg["engram_stage"].value_or(true) && !cfg["engram_prefetch"].value_or(true) &&
                 !cfg["server"]["prepare_prefill"].value_or(true), "Host fallback");
+    require(cfg["server"]["draft_vocab"].value<std::string>() == "adaptive",
+            "Host transport lost adaptive drafting");
     char path[] = "/tmp/cordite-memory-XXXXXX";
     require(mkdtemp(path), "Temporary directory");
     struct Fixture {

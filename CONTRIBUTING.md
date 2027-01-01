@@ -49,6 +49,10 @@ See [security reporting](SECURITY.md) before sharing logs.
 
 For new results include the command, sample size, stop policy, seed,
 thinking mode, engram format, MTP settings and timing boundaries.
+Record draft coverage, rejection mode, GPU presence, grouping and the
+number of ready streams. Include the projection layout and actual
+draft counters when comparing MTP policies. Compare seeded runs in
+isolation and separate sampling changes from fixed-history checks.
 State whether rates are medians or pooled across requests. Identify
 subsets and reruns, and keep controls separate from tuned builds.
 Keep [live measurements](docs/RELEASE_CHECKS.md#live-speed-checks) separate

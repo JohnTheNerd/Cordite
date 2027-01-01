@@ -51,6 +51,7 @@ struct Settings {
     bool prefix_cache = false;
     bool extended = false, vision = false, search = false, remote_images = false;
     bool fp8_engrams = false;
+    DraftVocab draft_vocab = DraftVocab::adaptive;
     size_t compressed_bytes = 0;
     size_t host_rows = 0;
 };

@@ -45,6 +45,10 @@ pool_only = false
 prepare_prefill = false
 # Share expert reads across speculative verification positions.
 group_verify = false
+# Group repeated experts for four through seven independent decode rows.
+group_decode = true
+# Use a target-only batch for two ready streams. Can slow predictable output.
+batch_pair = false
 # Assign a warp per verification position in the residual mixer.
 stripe_mix = false
 # Keep query values in registers during single-stream index scans.
@@ -55,6 +59,11 @@ batch_select = false
 shard_draft = false
 # Publish compact score tiles directly to mapped host memory.
 direct_top = false
+# Apply presence-only penalties before selecting the global top-k.
+presence_top = true
+# Adaptive MTP keeps the full target vocabulary. Set "full" to disable
+# smaller drafts globally. Other options are "70k", "103k" and "prompt".
+draft_vocab = "adaptive"
 remote_images = false
 image_hosts = []
 search = false

@@ -5,6 +5,14 @@ host RAM. CPU-only checks, single-GPU microbenchmarks and external
 baselines are labeled separately. Results span December 27–31, 2026. Cache size, engram precision, workload
 and timing boundaries matter when comparing them.
 
+The headline results use **adaptive draft vocabulary, GPU presence
+penalties and grouped expert reads at widths four through seven**.
+Both history copying and two-client batching stayed off. For the
+earlier December 31 runs, set `draft_vocab = "full"`,
+`presence_top = false` and `group_decode = false` in `[server]`.
+The [draft trials](RESEARCH.md#request-local-draft-vocabulary) vary
+coverage independently of the presence optimization.
+
 To reproduce the Cordite QAT-HAWQ runs with BF16 engrams, use the
 [combined checkpoint on Hugging Face](https://huggingface.co/johnthenerd/Qwen4-35B-A3B-QAT-HAWQ-BF16-Engrams).
 It pairs the fused Cyankiwi revision `dce1f6df` with the original Qwen
@@ -14,6 +22,7 @@ bundled FP8 table. See [checkpoint setup](../README.md#checkpoints).
 | Question | Evidence |
 |---|---|
 | How fast is the warm BF16 service? | [Live prefill, decode and answer timing](#live-bf16-throughput) · [Kernel timings](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing) |
+| How did the defaults affect speed? | [Before and after](#what-changed-with-the-new-defaults) · [Actual draft coverage](#which-draft-heads-ran) · [Sustained writing and code](#sustained-single-stream-decode) |
 | Which optimizations ran and why? | [Execution paths and switches](PERFORMANCE.md) · [Trade-offs](PERFORMANCE.md#trade-offs-and-discarded-experiments) |
 | Did the optimization change answers? | [Live regression checks](#live-accuracy-checks) · [Fixed score vectors](DECODE_PROFILE.md#parallel-mixers-and-sparse-indexing) |
 | What happens with multiple callers? | [Live throughput by client count](#eight-clients-on-the-live-bf16-service) · [Earlier comparison](#eight-streams-compared-with-sglang) · [Queue stalls](#interactive-stalls) · [Shared KV](#shared-context-under-load) |
@@ -36,7 +45,7 @@ section. GPU activity on the two devices overlaps.
 On December 31, 2026 we ran the [live speed client](RELEASE_CHECKS.md#live-speed-checks)
 against one already-warm, source-built Cordite service. The [README](../README.md#how-fast)
 reports the peaks, length medians, pooled rates and longer answers.
-The [full numeric record](3090-nvlink.json) is under `live_bf16_2026_12_31`.
+The [full numeric record](3090-nvlink.json) is under `adaptive_bf16_2026_12_31`.
 The top-level `date` in that archive refers to the original December 27
 data. Later runs use dated keys.
 
@@ -62,8 +71,8 @@ data. Later runs use dated keys.
   divides accepted proposals by proposed tokens. Throughput includes
   reasoning and tool markup. It excludes download and startup.
 - **Traffic check.** The client checked the queue and admission deltas.
-  Aggregate journal counters covering all three tests matched **57
-  completions, 3,182,592 prefilled tokens, 45,099 decoded tokens after
+  Aggregate scheduler counters covering all three tests matched **57
+  completions, 3,182,592 prefilled tokens, 38,022 decoded tokens after
   the first and 57 prefix bypasses**. No detected overlaps, cached
   tokens, cancellations, errors or restarts. Peak reported active count
   was one with zero waiting or paused. The check used no request bodies.
@@ -72,27 +81,28 @@ data. Later runs use dated keys.
 
 | Input tokens | Task | Output tokens | Reasoning tokens | MTP accepted | Decode min / median / max (tok/s) | HTTP time (s) |
 |---:|---|---:|---:|---:|---:|---:|
-| 1,024 | writing | 192 | 192 | 68.9% | 260.0 / 261.9 / 264.7 | 0.843 |
-| 1,024 | code | 192 | 192 | 57.0% | 218.5 / 223.3 / 228.9 | 0.963 |
-| 1,024 | tools | 44 | 15 | 82.5% | 335.4 / 336.9 / 340.4 | 0.236 |
-| 8,192 | writing | 192 | 192 | 55.9% | 210.8 / 214.6 / 220.6 | 1.606 |
-| 8,192 | code | 192 | 192 | 56.3% | 219.7 / 219.8 / 228.2 | 1.584 |
-| 8,192 | tools | 44 | 15 | 82.5% | 293.5 / 295.0 / 325.5 | 0.864 |
-| 16,384 | writing | 192 | 192 | 64.2% | 229.8 / 231.4 / 235.4 | 2.316 |
-| 16,384 | code | 192 | 192 | 66.1% | 234.3 / 235.4 / 239.0 | 2.307 |
-| 16,384 | tools | 50 | 21 | 77.1% | 299.3 / 299.4 / 305.6 | 1.650 |
-| 65,536 | writing | 192 | 192 | 61.5% | 220.6 / 221.8 / 228.0 | 7.239 |
-| 65,536 | code | 192 | 192 | 62.8% | 233.4 / 233.6 / 235.2 | 7.218 |
-| 65,536 | tools | 50 | 21 | 77.1% | 284.4 / 284.9 / 291.1 | 6.606 |
-| 261,120 | writing | 192 | 192 | 51.3% | 174.8 / 175.1 / 178.2 | 29.865 |
-| 261,120 | code | 192 | 192 | 63.2% | 200.8 / 201.7 / 203.9 | 30.105 |
-| 261,120 | tools | 169 | 140 | 75.5% | 241.9 / 243.0 / 244.3 | 30.053 |
+| 1,024 | writing | 192 | 192 | 68.9% | 281.9 / 282.3 / 289.6 | 0.789 |
+| 1,024 | code | 192 | 192 | 63.7% | 275.3 / 276.8 / 281.9 | 0.799 |
+| 1,024 | tools | 44 | 15 | 82.5% | 372.4 / 373.5 / 376.1 | 0.225 |
+| 8,192 | writing | 192 | 192 | 55.9% | 228.5 / 230.1 / 235.3 | 1.536 |
+| 8,192 | code | 192 | 192 | 61.9% | 238.9 / 239.7 / 244.2 | 1.503 |
+| 8,192 | tools | 44 | 15 | 82.5% | 338.4 / 351.4 / 358.5 | 0.828 |
+| 16,384 | writing | 192 | 192 | 64.2% | 247.6 / 248.4 / 252.5 | 2.247 |
+| 16,384 | code | 192 | 192 | 56.7% | 237.0 / 237.6 / 242.7 | 2.286 |
+| 16,384 | tools | 50 | 21 | 77.1% | 327.3 / 329.6 / 330.8 | 1.619 |
+| 65,536 | writing | 192 | 192 | 61.5% | 238.9 / 238.9 / 242.7 | 7.164 |
+| 65,536 | code | 192 | 192 | 62.9% | 249.4 / 250.1 / 252.4 | 7.143 |
+| 65,536 | tools | 50 | 21 | 77.1% | 312.6 / 313.0 / 318.4 | 6.554 |
+| 261,120 | writing | 192 | 192 | 51.3% | 186.0 / 186.2 / 186.6 | 29.619 |
+| 261,120 | code | 192 | 192 | 64.0% | 220.4 / 220.4 / 221.1 | 29.866 |
+| 261,120 | tools | 158 | 129 | 74.0% | 265.7 / 265.8 / 266.0 | 29.833 |
 
-The **340.4 tok/s** peak covers 43 tokens after the first on a short
-function call. The **12,068 tok/s** peak was the prefill phase of an
-8,192-token coding prompt. No single request set both records.
-At 261,120 tokens, median first-token latency reached 29.147 seconds
-despite pooled decode above 200 tok/s. The repetitive inventory is
+The **376.1 tok/s** peak covers 43 tokens after the first on a short
+function call. Peak prefill of **12,147 tok/s** came from a separate
+8,192-token tool request. The first 1K writing request after warmup
+prefilled at 2,951 tok/s. We included it in the results.
+At 261,120 tokens, median first-token latency reached 28.988 seconds
+despite pooled decode of 217.2 tok/s. The repetitive inventory is
 useful for fixing lengths. See [fresh documents](#lossless-bf16-cache)
 for a different distribution and [multiple callers](#interactive-stalls)
 for scheduling costs.
@@ -103,10 +113,18 @@ After the sweep we reran writing and code at 1,024 input tokens with a
 4,096-token cap. We ran three repetitions of each with xhigh and three
 with thinking explicitly off. Each mode used its own sampling defaults.
 The [answer table](../README.md#how-long-does-an-answer-take) counts
-normal stops with visible text. All six xhigh replies ended at the cap
-during reasoning. The direct responses finished with visible text on
-all six requests. This is a timing and termination check on two prompts.
-It does not estimate an answer completion rate across tasks.
+normal stops with visible text. Direct mode returned all six answers.
+In xhigh mode the story finished three times with 1,006 reasoning
+tokens and 1,899 total tokens. The code replies exhausted all 4,096
+tokens during reasoning. These repeated responses cover two prompts.
+They cannot establish an answer completion rate across tasks.
+
+All four long-answer cases changed message digest from the earlier
+build. The direct coding reply shrank from 3,613 to 3,412 tokens
+and median HTTP time fell from 15.578 to 9.854 seconds. With xhigh
+the writing rate fell, yet the reply finished in 8.429 seconds.
+The earlier run hit the cap during reasoning after 15.920 seconds.
+The changed mix of reasoning and answer text affects decode speed.
 
 These results describe the configured source build. The [automatic
 launch test](#automatic-launch-on-the-combined-checkpoint) separately
@@ -115,13 +133,67 @@ release artifact. The earlier FP8 results differ in model inputs,
 execution settings, generated sequences and measurement session.
 Their differences cannot isolate the effect of compression.
 
+### What changed with the new defaults?
+
+These are pooled rates from the same benchmark clients on two builds
+with the same checkpoint, GPUs, warmed BF16 table and request budgets.
+The archive retains the original `live_bf16_2026_12_31` and
+`live_concurrency_2026_12_31` records. All rows use decode after the
+first token or simultaneous decode except the last, which includes
+prefill. Percentages use unrounded rates.
+
+| Workload | Earlier tok/s | Current tok/s | Change |
+|---|---:|---:|---:|
+| Direct writing, 4,096 cap | 157.4 | 197.9 | +25.7% |
+| Direct code, 4,096 cap | 233.2 | 349.4 | +49.8% |
+| xhigh writing, 4,096 cap | 258.8 | 227.7 | -12.0% |
+| xhigh code, 4,096 cap | 271.1 | 274.5 | +1.2% |
+| xhigh mix, 1,024 input | 248.4 | 288.5 | +16.1% |
+| xhigh mix, 8,192 input | 225.2 | 244.0 | +8.3% |
+| xhigh mix, 16,384 input | 240.3 | 251.6 | +4.7% |
+| xhigh mix, 65,536 input | 234.0 | 251.6 | +7.5% |
+| xhigh mix, 261,120 input | 202.1 | 217.2 | +7.5% |
+| Eight clients, common decode | 671.3 | 637.6 | -5.0% |
+| Eight clients, end to end | 625.9 | 596.1 | -4.8% |
+
+The context mix gives each task three requests. A longer response
+contributes more tokens. At seed 42, 9 of 15 distinct context cases
+matched the earlier message digest. Rejection sampling can change
+the token sequence, acceptance and length. The eight-client workload
+uses no fixed seed. These are separate runs of the whole system.
+For a controlled change to coverage alone see the [draft sweep](RESEARCH.md#request-local-draft-vocabulary).
+
+### Which draft heads ran?
+
+These [counter deltas](SERVING.md#decode-scheduling) count learned
+projections. A round can propose up to four tokens. Every run recorded
+zero history copies. The eight-client row includes 16 serial warmups.
+The timed bursts appear separately below.
+
+| Run | Requests | MTP rounds | 70K projections | 103K projections | Full projections |
+|---|---:|---:|---:|---:|---:|
+| Context sweep | 45 | 2,454 | 4,236 | 2,424 | 0 |
+| Long xhigh | 6 | 7,182 | 7,548 | 8,442 | 0 |
+| Long direct | 6 | 4,293 | 7,656 | 4,395 | 0 |
+| Eight clients with warmup | 88 | 565 | 1,139 | 700 | 0 |
+| Width sweep | 108 | 770 | 1,381 | 387 | 0 |
+| Sustained with warmup | 49 | 36,444 | 51,038 | 36,103 | 563 |
+
+The 57 serial chat requests used only reduced projections. This
+synthetic mix contains English, code and a simple tool definition.
+The sustained workload used the full head 563 times. In a separate
+512-token [language-switch trial](RESEARCH.md#request-local-draft-vocabulary)
+a single request used all three heads, with 94, 118 and 349 projections
+respectively. Counts track proposals, including ones that the target
+later rejected.
+
 ## Eight clients on the live BF16 service
 
-**27,648 output tokens in 44.17 seconds** of HTTP request time.
+**27,648 output tokens in 46.38 seconds** of HTTP request time.
 On December 31 we sent nine bursts of eight streams to the same
 [warm BF16 service](#live-bf16-throughput). The fastest writing burst
-delivered **689.4 output tokens/s** during simultaneous decode.
-Across all nine bursts the service delivered **625.9 output tokens/s**
+delivered **655.4 output tokens/s** during simultaneous decode.
+Across all nine bursts the service delivered **596.1 output tokens/s**
 including prefill. Inputs are excluded from the token count.
 
 We used the native `/generate` endpoint and the [historical eight-stream
@@ -134,10 +206,10 @@ tools. They do not measure time to a finished answer.
 
 | Workload | Peak decode | Median decode | Pooled decode | Pooled end to end | MTP rounds |
 |---|---:|---:|---:|---:|---:|
-| Writing | 689.4 | 689.2 | 688.6 | 644.3 | 0 |
-| Mixed | 663.6 | 661.5 | 662.0 | 618.0 | 5 |
-| Code | 665.9 | 664.5 | 663.8 | 616.3 | 0 |
-| All | 689.4 | 664.5 | 671.3 | 625.9 | 5 |
+| Writing | 655.4 | 654.6 | 653.9 | 612.7 | 0 |
+| Mixed | 628.1 | 625.6 | 626.0 | 586.9 | 3 |
+| Code | 635.6 | 632.4 | 633.4 | 589.3 | 0 |
+| All | 655.4 | 632.4 | 637.6 | 596.1 | 3 |
 
 All rates are **aggregate output tokens/s**. Shared decode starts when
 the last stream delivers its first token update and ends when the
@@ -148,13 +220,20 @@ Pooled rates divide total tokens by total time for the relevant window.
 Idle checks and warmups are excluded. The all-workload median uses
 nine bursts. The fastest result is a burst average.
 
+The earlier nine bursts pooled 671.3 tok/s in simultaneous decode
+and 625.9 end to end. This rerun was 5.0% and 4.8% slower respectively.
+Only three speculative rounds ran during timed bursts. The width-eight
+graph already grouped expert reads, and the new grouping switch applies
+at widths four to seven. These measurements do not identify the cause
+of the regression. They give no evidence of a speedup at eight clients.
+
 ### When does MTP switch off?
 
 The [scheduler](PERFORMANCE.md#scheduling) decides by **ready decoders**.
 One eligible stream can speculate adaptively. With multiple active jobs,
 one or two ready streams can each speculate at depth two. Three to eight
 ready streams share a target-only graph. After joining that graph a
-stream stays target-only for the rest of its decode. The five MTP rounds
+stream stays target-only for the rest of its decode. The three MTP rounds
 in the mixed bursts were counted over whole requests. Different prompt
 lengths can leave only one or two decoders ready while others prefill.
 
@@ -165,14 +244,14 @@ pool three bursts per width, in aggregate output tokens/s.
 
 | Clients | Pooled decode | Pooled end to end | MTP rounds by trial |
 |---:|---:|---:|---:|
-| 1 | 315.8 | 298.3 | 72 / 72 / 72 |
-| 2 | 282.1 | 269.7 | 198 / 198 / 198 |
-| 3 | 382.2 | 359.1 | 0 / 0 / 0 |
-| 4 | 450.6 | 418.9 | 0 / 0 / 0 |
-| 5 | 501.9 | 464.0 | 0 / 0 / 0 |
-| 6 | 539.7 | 496.4 | 0 / 0 / 0 |
-| 7 | 578.8 | 529.1 | 0 / 0 / 0 |
-| 8 | 676.9 | 609.8 | 0 / 0 / 0 |
+| 1 | 347.6 | 328.7 | 69 / 69 / 69 |
+| 2 | 315.0 | 298.1 | 187 / 188 / 188 |
+| 3 | 375.6 | 352.5 | 0 / 0 / 0 |
+| 4 | 448.6 | 417.7 | 0 / 0 / 0 |
+| 5 | 505.9 | 467.6 | 0 / 0 / 0 |
+| 6 | 549.8 | 504.4 | 0 / 0 / 0 |
+| 7 | 590.0 | 537.9 | 0 / 0 / 0 |
+| 8 | 655.6 | 591.5 | 0 / 0 / 0 |
 
 Two clients delivered less total throughput than one here. Changing
 client count also changes scheduling, token paths and acceptance. This
@@ -190,7 +269,57 @@ hits, cancellations, errors, pauses or restarts. The first run logged
 eight active clients. The width sweep logged activity only after each
 burst drained, so its concurrency comes from overlapping client streams.
 See [reproduction commands](RELEASE_CHECKS.md#live-concurrent-throughput)
-and `live_concurrency_2026_12_31` in the [aggregate data](3090-nvlink.json).
+and `adaptive_concurrency_2026_12_31` in the [aggregate data](3090-nvlink.json).
+
+### Copying and two-client batching
+
+History copying and two-client batching are off by default. Grouping
+expert reads from four to seven clients is on. These exploratory trials used
+separate builds and workloads. The figures are decode tokens/s. They
+do not enter the headline tables.
+
+| Workload | Change | Off | On |
+|---|---|---:|---:|
+| Near-verbatim Python edit, direct, adaptive draft | `history_copy` | 421.5 | 469.4 |
+| Two clients, thinking, code and writing | `batch_pair` | 234.7 | 268.9 |
+| Two clients, predictable inventory, partial cache | `batch_pair` | 299.7 | 272.0 |
+| Six clients, direct with GPU presence | `group_decode` | 503.1 | 537.0 |
+| Six clients, thinking | `group_decode` | 506.1 | 538.5 |
+
+**Try copying on edits.** One request asked for a rename in an
+866-token Python fixture (seed 77, 384 output tokens). Copying saved
+learned proposals over 64 rounds. A separate full-draft trial (seed
+107, 384 forced tokens) accepted 241 copied tokens in 64 rounds and
+rose from 378.1 to 451.1. New code, prose and inventory generation
+produced no copy attempts in that trial. An earlier thinking repetition
+test slowed down. Building the index and searching recent history add
+work, and the target still has to check a poor guess. Enable
+[`history_copy` on the request](SERVING.md#decode-scheduling) when
+long exact matches are likely.
+
+**Test batching with your own pair of clients.** Once both streams
+join the target-only graph they give up further speculative rounds.
+Sharing reads helped when drafts were hard to predict. On regular
+output, MTP could advance several tokens per round and won instead.
+The [server switch](SERVING.md#optional-execution-settings) affects
+all pairs. Grouping expert reads is independent of that threshold.
+
+The code and writing trials used 256 forced tokens per stream and
+seeds starting at 42. They timed decode from the last first token
+until the last completion, which can count work done during startup.
+Prefix hits varied. The two-client thinking result including prefill
+was 254.8 tokens/s with batching. Use the stricter simultaneous window
+above for the headline throughput. These short comparisons identify
+workloads worth testing and have limited repeat coverage.
+
+**Why can the answer change under load?** A stream may take one more
+speculative step before the other streams become ready. With rejection
+sampling, that can change which random draws reach the target. In a
+repeat trial the eight-client story changed after one extra MTP round
+with both penalty implementations. In a [fixed-draw control](RESEARCH.md#integrated-checks)
+all 16 concurrent replies matched serial runs. This checks one source
+of variation. It cannot establish equal task accuracy, especially if
+aggregate context pressure also changes the KV tier.
 
 ## Quality and agent results
 
@@ -342,6 +471,9 @@ logit comparison. See the [live procedure](RELEASE_CHECKS.md#accuracy-checks-on-
 and `live_accuracy_2026_12_29` in the [aggregate file](3090-nvlink.json).
 
 ### December 31 follow-up with lossless BF16 engrams
+
+These checks preceded the adaptive defaults. For the new build see
+[fixed-draw and target-score checks](RESEARCH.md#integrated-checks).
 
 We repeated the [live checks](RELEASE_CHECKS.md#accuracy-checks-on-a-running-service)
 with the combined QAT checkpoint, CPU compression, 32 GiB of RAM and
@@ -1760,13 +1892,39 @@ checkpoint.
 
 ## Sustained single-stream decode
 
-The same server then ran three passes of eight writing prompts and
-eight programming prompts per pass. This produced 98,304 forced
-tokens across 48 streams, plus a 96-token warmup. Each stream started
+### Adaptive drafts on warm BF16
+
+On December 31 the [warm BF16 server](#live-bf16-throughput) ran the
+[original sustained workload](RELEASE_CHECKS.md#sustained-decode-with-adaptive-drafts)
+after the concurrency sweep. Each of three passes used eight writing
+and eight programming prompts, one at a time. This produced 98,304
+forced tokens across 48 streams, plus a 96-token warmup. Each stream started
 with a fresh salt. We used raw completions at temperature 1, top-p
 0.95 and top-k 20, without a fixed seed. Each rate pools sustained
 decode after the first 128 tokens and any overlapping stream update.
 The gap columns use all updates that increased the token count.
+The server counted 49 completions, 98,351 tokens after the first
+token of each request and no cache hits. See
+`adaptive_sustained_2026_12_31` in the [archive](3090-nvlink.json).
+
+| Pass | Writing tokens/s | Code tokens/s | Median TTFT writing / code | p95 gap writing / code |
+|---|---:|---:|---:|---:|
+| 1 | 229.16 | 348.59 | 45 / 49 ms | 10.25 / 11.35 ms |
+| 2 | 233.36 | 342.62 | 45 / 49 ms | 10.30 / 11.39 ms |
+| 3 | 240.75 | 355.62 | 45 / 49 ms | 10.42 / 11.34 ms |
+| Median rate | **233.36** | **348.59** | | |
+
+All three passes cleared the original targets of 200 tokens/s for writing
+and 300 for code.
+The benchmark forces generation even after a stop token. Use
+[chat completion timing](../README.md#how-long-does-an-answer-take)
+to see how long an answer takes with ordinary stopping.
+
+### Earlier sustained results
+
+The earlier run used the same workload on a different build and
+cache configuration. Changes in sampling, cache and execution paths
+prevent attributing the difference to adaptive coverage alone.
 
 | Pass | Writing tokens/s | Code tokens/s | Median TTFT writing / code | p95 gap writing / code |
 |---|---:|---:|---:|---:|

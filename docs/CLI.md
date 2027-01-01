@@ -89,7 +89,7 @@ shared caches or access policy, use [configured serving](SERVING.md).
   of the vision encoder at each width. It refuses a launch that does
   not fit. The per-request reasoning and sampling controls still apply.
 
-For `serve --model DIR`, override individual choices with `--slots`, `--cache-mib`, `--hot-mib`,
+For `serve --model DIR`, override individual choices with `--draft-vocab`, `--slots`, `--cache-mib`, `--hot-mib`,
 `--effort` or `--port`. An explicit `--slots` value must be between 1 and 8 and fit as requested.
 A nonzero GPU row cache disables automatic compression and staging.
 Use `--plan` to write the estimated configuration to stdout without
@@ -148,6 +148,7 @@ history. By default each generation loads the model, processes one prompt and ex
 | --scalar-prefill | Use the older 32-row graph path, including its original expert layout |
 | --eager | Target-only, one token per step, no CUDA graphs |
 | --mtp | Fixed three-draft graph verification, also the default when count is at least five |
+| --draft-vocab MODE | Set draft coverage to adaptive (default), prompt, 70k, 103k or full. This works independently of draft depth. |
 | --depth N | Select one to four drafts instead of three |
 | --adaptive | Start at four drafts and adjust from the number accepted over 24 rounds, then every 128 rounds |
 | --staged | Enable adaptive MTP. After 24 rounds, stop extending a chain when a sampled proposal has probability below 0.8. Still verify that token |
@@ -157,12 +158,22 @@ history. By default each generation loads the model, processes one prompt and ex
 | --benchmark | Suppress output and ignore EOS. Report sustained timing after the batch containing token 128. Requires graphs and count above 128 |
 | --host | Force pinned host transfers to exercise the fallback |
 
+Both `serve` and `generate` default to adaptive draft vocabulary for
+eligible MTP steps. The command line overrides `[server].draft_vocab`.
+Use `--draft-vocab full` to keep all proposals on the full head, including
+with `serve --hf`. This preserves MTP. See [draft selection](SERVING.md#decode-scheduling)
+for request controls and the effect on seeded output.
+
 With no execution flags, generation uses CUDA graphs and seeded verification.
 The draft proposes a continuation, then the full model samples using the same
 random draws as target-only generation. Only matching tokens can advance the
 draft prefix. The last few tokens run on the target alone. Use --graphs alone
 to bypass drafting or --eager for the diagnostic path. MTP loads about 844
-MiB of extra weights per GPU. Each request reserves additional rollback space.
+MiB of extra weights per GPU. Reduced drafts can add a 256.25 MiB
+copy on GPU 1 for balanced projection with NVLink. Cordite falls back
+to local rows when needed. Each request reserves additional rollback space.
+See the [draft comparison](RESEARCH.md#request-local-draft-vocabulary)
+for speed and seeded replay results.
 
 For higher sampled throughput, combine --staged and --rejection as in the
 example. Use --adaptive to adjust the depth without early stops. With

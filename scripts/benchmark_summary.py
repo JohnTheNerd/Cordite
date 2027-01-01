@@ -28,6 +28,9 @@ def serving(data):
     for key in ("slots", "effort", "hot_mib", "pool_only", "prepare_prefill", "shard_draft",
                 "group_verify", "direct_top"):
         require(settings["server"][key] == profile[key], f"Review {key} in the FP8 example")
+    server = settings["server"]
+    require(server["draft_vocab"] == "full" and not server["presence_top"]
+            and not server["group_decode"] and not server["batch_pair"], "Review earlier FP8 defaults")
     for key in profile["before_and_after_switches"]:
         require(settings["server"][key] is True, f"Enable {key} in the FP8 example")
     rows = run["context_http"]
@@ -66,8 +69,13 @@ def serving(data):
     return ["\n".join(t) for t in (table, paired, prefill)]
 
 
+def pooled_decode(samples):
+    return sum(r["generated"] - 1 for r in samples) / sum(
+        (r["generated"] - 1) / r["decode"] for r in samples)
+
+
 def live_serving(data):
-    run = data["live_bf16_2026_12_31"]
+    run = data["adaptive_bf16_2026_12_31"]
     info = run["profile"]
     require(info["engram_format"] == "bf16" and info["engram_compressed_bytes"] == 28215158784
             and info["engram_host_capacity_rows"] == 160003584 and info["engram_hot_mib"] == 0
@@ -84,7 +92,11 @@ def live_serving(data):
             and all(config["server"][key] for key in ("vision", "long_kv", "tensor_core", "prepare_prefill",
                                                         "group_verify", "shard_draft", "stripe_mix",
                                                         "scan_index", "batch_select")), "Review warm BF16 example")
-    for k, value in run["execution"].items():
+    settings = run["execution"]
+    require(run["draft_projection"] == "balanced" and settings["draft_vocab"] == "adaptive"
+            and settings["presence_top"] and settings["group_decode"] and not settings["batch_pair"],
+            "Review adaptive defaults")
+    for k, value in settings.items():
         section = config if k.startswith("engram_") else config["server"]
         require(section.get(k, False) == value, f"Review BF16 switch {k}")
     rows = run["context"]
@@ -119,10 +131,6 @@ def live_serving(data):
                         and not r["answer"], "Unexpected short case")
         return samples
 
-    def pooled(samples):
-        return sum(r["generated"] - 1 for r in samples) / sum(
-            (r["generated"] - 1) / r["decode"] for r in samples)
-
     def med(samples, field):
         return median(r[field] for r in samples)
 
@@ -148,7 +156,7 @@ def live_serving(data):
                           f"{accept:.1%} | {rates} | {med(samples, 'wall'):.3f} |")
         rates = " | ".join(f"{med(combined[i:i + 3], 'decode'):.1f}" for i in (0, 3, 6))
         table.append(f"| {length:,} | {med(combined, 'prefill'):,.0f} | {med(combined, 'ttft'):.3f} | "
-                     f"{rates} | {pooled(combined):.1f} |")
+                     f"{rates} | {pooled_decode(combined):.1f} |")
 
     require(run["direct_effort"] == "off" and len(run["direct"]) == 6 and run["context_cap"] == 192
             and run["answer_cap"] == 4096 and run["overlaps"] == 0 and run["pauses"] == 0,
@@ -159,14 +167,19 @@ def live_serving(data):
         for task in tasks[:2]:
             samples = group(records, 1024, task, 4096)
             done = sum(r["stop"] == "stop" and r["answer"] for r in samples)
-            require(len({r["digest"] for r in samples}) == 1, "Answer replay changed")
+            fields = ("generated", "reasoning", "digest", "mtp_rounds", "mtp_proposed_tokens",
+                      "mtp_accepted_tokens", "stop", "answer")
+            require(all(r[k] == samples[0][k] for r in samples for k in fields), "Answer replay changed")
             if mode == "Direct":
                 require(done == 3 and not any(r["reasoning"] for r in samples), "Incomplete direct answer")
+            elif task == "writing":
+                require(done == 3 and all(0 < r["reasoning"] < r["generated"] for r in samples),
+                        "Review xhigh writing completion")
             else:
                 require(all(r["stop"] == "length" and not r["answer"] and
-                            r["reasoning"] == r["generated"] == 4096 for r in samples), "Review xhigh limit")
+                            r["reasoning"] == r["generated"] == 4096 for r in samples), "Review xhigh code limit")
             longer.append(f"| {task.title()} | {mode} | {done}/3 | {med(samples, 'generated'):,} | "
-                          f"{med(samples, 'reasoning'):,} | {pooled(samples):.1f} | {med(samples, 'wall'):.3f} |")
+                          f"{med(samples, 'reasoning'):,} | {pooled_decode(samples):.1f} | {med(samples, 'wall'):.3f} |")
     peaks = ["| Fastest single request | Rate (tok/s) | Input tokens | Task | Output tokens |",
              "|---|---:|---:|---|---:|"]
     for metric in ("prefill", "decode"):
@@ -700,8 +713,8 @@ def replay_rows(data):
 
 
 def concurrency_tables(data):
-    run = data["live_concurrency_2026_12_31"]
-    require(run["profile"] == data["live_bf16_2026_12_31"]["profile"], "Different serving profiles")
+    run = data["adaptive_concurrency_2026_12_31"]
+    require(run["profile"] == data["adaptive_bf16_2026_12_31"]["profile"], "Different serving profiles")
     for key, wanted in (("eight", 88), ("widths", 108)):
         rows = run[key]["rows"]
         log = run[key]["journal"]
@@ -755,11 +768,145 @@ def concurrency_tables(data):
     return "\n".join(eight), "\n".join(widths), claims
 
 
+def draft_tables(data):
+    trials = data["draft_trials_2026_12_31"]
+    policies = {"full": "Full", "small": "70K", "wide": "103K", "prompt": "Prompt only", "adaptive": "Adaptive"}
+    modes = ("Direct", "xhigh")
+
+    def pooled(rows, key):
+        return sum(r["generated"] - 1 for r in rows) / sum(r["seconds"][key] for r in rows)
+
+    for name, count, seeds in (("coverage", 48, [73, 97, 139]), ("fixed_draws", 12, [127]),
+                               ("longer", 16, [211, 271])):
+        rows = trials[name]
+        keys = set(policies) if name == "coverage" else set(policies) - {"prompt"}
+        tasks = {r["task"] for r in rows}
+        require(len(rows) == count == len(tasks) * len(modes) * len(seeds)
+                and {(r["task"], r["mode"], r["seed"]) for r in rows}
+                == {(t, m, s) for t in tasks for m in modes for s in seeds}, "Incomplete draft sweep")
+        for r in rows:
+            expected = 1024 if name == "longer" and r["prompt"] == 1024 else 384
+            require(set(r["seconds"]) == keys and all(0 < v < math.inf for v in r["seconds"].values())
+                    and r["generated"] == (512 if name == "fixed_draws" else expected)
+                    and set(r["same"]) <= keys - {"full"}, "Invalid draft timing")
+            if name == "fixed_draws":
+                require(set(r["same"]) == keys - {"full"}, "Fixed draw changed")
+
+    rows = trials["coverage"]
+    sweep = ["| Draft policy | Direct | xhigh | Pooled | Same ID hash as full |", "|---|---:|---:|---:|---:|"]
+    for key, label in policies.items():
+        rates = [pooled([r for r in rows if r["mode"] == mode], key) for mode in modes]
+        same = sum(key == "full" or key in r["same"] for r in rows)
+        sweep.append(f"| {label} | {rates[0]:.1f} | {rates[1]:.1f} | {pooled(rows, key):.1f} | {same}/48 |")
+
+    longer = ["| Task | Mode | Full | 70K | 103K | Adaptive |", "|---|---|---:|---:|---:|---:|"]
+    for task, label in (("switch", "Language switch"), ("cn", "Chinese"), ("code", "Python at 100K"),
+                        ("writing", "Story at 100K")):
+        for mode in modes:
+            rows = [r for r in trials["longer"] if r["task"] == task and r["mode"] == mode]
+            require(len(rows) == 2 and all(r["prompt"] == (100352 if task in ("code", "writing") else 1024)
+                                           for r in rows), "Review long draft cases")
+            rates = " | ".join(f"{pooled(rows, k):.1f}" for k in ("full", "small", "wide", "adaptive"))
+            longer.append(f"| {label} | {mode} | {rates} |")
+
+    integrated = ["| Task | Mode | Original decode tok/s | GPU presence with full draft | GPU presence with adaptive draft |",
+                  "|---|---|---:|---:|---:|"]
+    for mode in modes:
+        for task, label in (("code", "Python LRU"), ("writing", "English story")):
+            rows = [r for r in trials["integrated"] if r["task"] == task
+                    and r["mode"] == ("off" if mode == "Direct" else mode)]
+            require(sorted(r["seed"] for r in rows) == [53, 54, 55], "Review integrated trials")
+            rates = " | ".join(f"{len(rows) / sum(1 / r[k] for r in rows):.1f}"
+                               for k in ("original", "full", "adaptive"))
+            integrated.append(f"| {label} | {mode} | {rates} |")
+    return ["\n".join(table) for table in (sweep, longer, integrated)]
+
+
+def projection_table(data):
+    live = data["adaptive_bf16_2026_12_31"]
+    bursts = data["adaptive_concurrency_2026_12_31"]
+    sustained = data["adaptive_sustained_2026_12_31"]
+    table = ["| Run | Requests | MTP rounds | 70K projections | 103K projections | Full projections |",
+             "|---|---:|---:|---:|---:|---:|"]
+    for name, calls, rows in (
+        ("Context sweep", live["mtp"]["context"], live["context"]),
+        ("Long xhigh", live["mtp"]["answers"], live["answers"]),
+        ("Long direct", live["mtp"]["direct"], live["direct"]),
+        ("Eight clients with warmup", bursts["eight"]["mtp"], bursts["eight"]["rows"]),
+        ("Width sweep", bursts["widths"]["mtp"], bursts["widths"]["rows"]),
+        ("Sustained with warmup", sustained["mtp"], None),
+    ):
+        counts = [calls[k] for k in ("draft_70k", "draft_103k", "draft_full")]
+        require(calls["copy_rounds"] == 0 and min(counts) >= 0
+                and calls["rounds"] <= sum(counts) <= 4 * calls["rounds"], "Review draft projections")
+        if rows is None:
+            requests = sustained["journal"]["finished"]
+        else:
+            requests = sum(r.get("requests", 1) for r in rows)
+            require(calls["rounds"] == sum(r["mtp_rounds"] for r in rows), "Check MTP totals")
+            if "mtp_proposed_tokens" in rows[0]:
+                require(sum(counts) == sum(r["mtp_proposed_tokens"] for r in rows), "Check proposal totals")
+        table.append(f"| {name} | {requests} | {calls['rounds']:,} | "
+                     f"{counts[0]:,} | {counts[1]:,} | {counts[2]:,} |")
+    return "\n".join(table)
+
+
+def sustained_table(data):
+    run = data["adaptive_sustained_2026_12_31"]
+    rows = run["rows"]
+    log = run["journal"]
+    require(run["profile"] == data["adaptive_bf16_2026_12_31"]["profile"]
+            and run["output"] == 2048 and run["skip"] == 128 and len(rows) == 6
+            and log["finished"] == 49 and log["decoded"] == 95 + 48 * 2047
+            and log["peak_active"] == 1 and all(log[k] == 0 for k in (
+                "cached", "peak_queued", "peak_paused", "cancelled", "errors")),
+            "Review sustained workload or traffic")
+    table = ["| Pass | Writing tokens/s | Code tokens/s | Median TTFT writing / code | p95 gap writing / code |",
+             "|---|---:|---:|---:|---:|"]
+    for i in range(3):
+        w, c = rows[2*i:2*i+2]
+        require(w["suite"] == c["suite"] == i+1 and (w["kind"], c["kind"]) == ("writing", "code")
+                and all(0 < r[k] < math.inf for r in (w, c)
+                        for k in ("tps", "median_ttft_s", "p50_gap_ms", "p95_gap_ms")), "Bad sustained pass")
+        table.append(f"| {i+1} | {w['tps']:.2f} | {c['tps']:.2f} | "
+                     f"{1000*w['median_ttft_s']:.0f} / {1000*c['median_ttft_s']:.0f} ms | "
+                     f"{w['p95_gap_ms']:.2f} / {c['p95_gap_ms']:.2f} ms |")
+    writing, code = (median(r["tps"] for r in rows if r["kind"] == k) for k in ("writing", "code"))
+    require(run["medians"] == {"writing": writing, "code": code}, "Wrong sustained medians")
+    table.append(f"| Median rate | **{writing:.2f}** | **{code:.2f}** | | |")
+    return "\n".join(table)
+
+
+def default_comparison(data):
+    def rates(prefix):
+        run = data[prefix + "_bf16_2026_12_31"]
+        concurrency = data[prefix + "_concurrency_2026_12_31"]
+
+        result = {}
+        for key, mode in (("direct", "Direct"), ("answers", "xhigh")):
+            for task in ("writing", "code"):
+                rows = [r for r in run[key] if r["task"] == task]
+                result[f"{mode} {task}, 4,096 cap"] = pooled_decode(rows)
+        for n in (1024, 8192, 16384, 65536, 261120):
+            result[f"xhigh mix, {n:,} input"] = pooled_decode([r for r in run["context"] if r["prompt"] == n])
+        bursts = [r for r in concurrency["eight"]["rows"] if r["stage"] == "sample"]
+        result["Eight clients, common decode"] = (sum(r["common_tokens"] for r in bursts)
+                                                  / sum(r["common_seconds"] for r in bursts))
+        result["Eight clients, end to end"] = sum(r["output"] for r in bursts) / sum(r["wall"] for r in bursts)
+        return result
+
+    before, after = rates("live"), rates("adaptive")
+    table = ["| Workload | Earlier tok/s | Current tok/s | Change |", "|---|---:|---:|---:|"]
+    for label, rate in before.items():
+        table.append(f"| {label} | {rate:.1f} | {after[label]:.1f} | {after[label]/rate-1:+.1%} |")
+    return "\n".join(table)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reference", action="store_true", help="Print JSON for tests/live_accuracy.py --reference")
-    mode.add_argument("--bf16-reference", action="store_true", help="Print the compressed BF16 replay cases")
+    mode.add_argument("--bf16-reference", action="store_true", help="Print the adaptive compressed BF16 replay cases")
     mode.add_argument("--check", action="store_true", help="Fail if the published tables differ")
     args = parser.parse_args()
     data = json.loads((ROOT / "docs/3090-nvlink.json").read_text())
@@ -773,7 +920,11 @@ def main():
     rates, reads = ram_tables(data)
     kernel, trace = warp_tables(data)
     eight, widths, claims = concurrency_tables(data)
-    for file, table in ((report, eight), (report, widths), ("README.md", live), ("README.md", peaks), ("README.md", longer),
+    sweep, long_drafts, integrated = draft_tables(data)
+    for file, table in (("docs/RESEARCH.md", sweep), ("docs/RESEARCH.md", long_drafts),
+                        ("docs/RESEARCH.md", integrated), (report, default_comparison(data)),
+                        (report, projection_table(data)), (report, sustained_table(data)),
+                        (report, eight), (report, widths), ("README.md", live), ("README.md", peaks), ("README.md", longer),
                         (report, detail), (report, headline), (report, comparison(data)), (report, diagnostics(data)),
                         (report, paired), (report, prefill), (report, engram_domains(data)),
                         (report, rates), (report, reads), (report, engram_reads(data)),
@@ -788,25 +939,23 @@ def main():
             print(table, end="\n\n")
     if args.check:
         readme = (ROOT / "README.md").read_text().split("## Quick start", 1)[0]
-        rows = data["live_bf16_2026_12_31"]["context"]
+        rows = data["adaptive_bf16_2026_12_31"]["context"]
         longest = [r for r in rows if r["prompt"] == 261120]
-        total = sum(r["generated"] - 1 for r in longest)
-        seconds = sum((r["generated"] - 1) / r["decode"] for r in longest)
         short = [r for r in rows if r["prompt"] == 1024]
-        short_rate = sum(r["generated"] - 1 for r in short) / sum(
-            (r["generated"] - 1) / r["decode"] for r in short)
         prefill_8k = median(r["prefill"] for r in rows if r["prompt"] == 8192)
         guide = (ROOT / "docs/PERFORMANCE.md").read_text()
         catalog = guide.split("## Optimization catalog", 1)[1].split("## Profile switches", 1)[0]
         count = catalog.count("\n- **")
-        require(f"catalog groups {count} optimizations" in catalog, "Review the optimization count")
+        require(f"catalog groups {count} optimizations" in catalog
+                and (ROOT / "README.md").read_text().count(f"{count} optimizations") == 2,
+                "Review the optimization count")
         for claim in (*claims, f"{count} optimizations", f"{prefill_8k:,.0f} tokens/s median at 8K",
-                      f"{short_rate:.1f} tokens/s pooled at 1K",
+                      f"{pooled_decode(short):.1f} tokens/s pooled at 1K",
                       f"{max(r['prefill'] for r in rows):,.0f} tokens/s peak prefill",
                       f"{max(r['decode'] for r in rows):.1f} tokens/s peak decode",
-                      f"pooled decode reached **{total / seconds:.1f} tokens/s"):
+                      f"pooled decode reached **{pooled_decode(longest):.1f} tokens/s"):
             require(claim in " ".join(readme.split()), "Review the README headline")
-        print("Twenty-five benchmark tables and both serving profiles match the aggregate data.")
+        print("Thirty-one benchmark tables and both serving profiles match the aggregate data.")
 
 
 if __name__ == "__main__":

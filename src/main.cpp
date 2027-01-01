@@ -101,11 +101,18 @@ template <class T> static T number(const std::string &text) {
 int main(int argc, char **argv) try {
     std::string snapshot;
     char serve_command[] = "serve", model_option[] = "--model";
-    char *automatic_args[] = {argv[0], serve_command, model_option, nullptr, nullptr};
+    char *automatic_args[] = {argv[0], serve_command, model_option, nullptr, nullptr, nullptr, nullptr};
     bool from_hub = argc >= 3 && std::string_view(argv[1]) == "serve" && std::string_view(argv[2]) == "--hf";
     if (argc == 1 || from_hub) {
         bool plan = from_hub && argc == 4 && std::string_view(argv[3]) == "--plan";
-        require(argc == 1 || argc == 3 || plan, "Use serve --hf [--plan] or serve --model DIR");
+        bool override_vocab = from_hub && argc == 5 && std::string_view(argv[3]) == "--draft-vocab";
+        require(argc == 1 || argc == 3 || plan || override_vocab,
+                "Use serve --hf [--plan | --draft-vocab MODE] or serve --model DIR");
+        if (override_vocab) {
+            parse_draft_vocab(argv[4]); // Reject invalid options before resolving weights.
+            automatic_args[4] = argv[3];
+            automatic_args[5] = argv[4];
+        }
 #ifndef CORDITE_CUDA
         require(plan, "Automatic serving requires CUDA. See cordite --help");
 #endif
@@ -118,14 +125,14 @@ int main(int argc, char **argv) try {
         if (plan)
             return 0;
         automatic_args[3] = snapshot.data();
-        argc = 4;
+        argc = override_vocab ? 6 : 4;
         argv = automatic_args;
     }
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         std::cout << R"(Cordite | Qwen4-35B-A3B on two RTX 3090s
 
 Usage: cordite
-       cordite serve --hf [--plan]
+       cordite serve --hf [--plan | --draft-vocab MODE]
        Download missing weights into the Hugging Face cache and serve on loopback.
        With --hf, --plan checks download space only.
        cordite COMMAND [--config local.toml] [OPTIONS]
@@ -141,6 +148,7 @@ Usage: cordite
   score       Score a token sequence
   generate    Complete stdin with --count N, optionally --chat
   serve       Start the HTTP API with optional --vision --long-kv --warm
+  generate and serve accept --draft-vocab adaptive|prompt|70k|103k|full (default adaptive)
 
 See docs/CLI.md for options and docs/SERVING.md for API examples.
 )";
@@ -189,7 +197,7 @@ See docs/CLI.md for options and docs/SERVING.md for API examples.
             flags.insert(k);
         else {
             static const std::set<std::string> allowed{
-                "--model", "--engrams",
+                "--model", "--engrams", "--draft-vocab",
                 "--hot-mib", "--port",      "--bind",   "--slots",       "--effort",
                 "--config",  "--cache-mib", "--count",  "--temperature", "--top-k",
                 "--top-p",   "--seed",      "--repeat", "--depth", "--min-p",
@@ -217,6 +225,8 @@ See docs/CLI.md for options and docs/SERVING.md for API examples.
         require(cmd == "generate" && !flags.contains("--benchmark") && !flags.contains("--eager") &&
                     !args.contains("--repeat"),
                 "Batch mode requires ordinary graph generation");
+    require(!args.contains("--draft-vocab") || cmd == "serve" || cmd == "generate",
+            "--draft-vocab requires serve or generate");
     const bool autostart = args.contains("--model");
     require(autostart || (!args.contains("--engrams") && !flags.contains("--plan")),
             "--plan and --engrams require serve --model");
@@ -245,6 +255,14 @@ See docs/CLI.md for options and docs/SERVING.md for API examples.
     }
     auto cfg = autostart ? toml::table{{"model", args.at("--model")}}
                          : toml::parse_file(args.contains("--config") ? args.at("--config") : "local.toml");
+    DraftVocab draft_vocab = DraftVocab::adaptive;
+    if (args.contains("--draft-vocab"))
+        draft_vocab = parse_draft_vocab(args.at("--draft-vocab"));
+    else if ((cmd == "serve" || cmd == "generate") && cfg["server"]["draft_vocab"]) {
+        auto mode = cfg["server"]["draft_vocab"].value<std::string>();
+        require(mode.has_value(), "Expected a string for draft_vocab");
+        draft_vocab = parse_draft_vocab(*mode);
+    }
     const bool tensor_prefill = flags.contains("--tensor-core") ||
                                 (!flags.contains("--scalar-prefill") &&
                                  (cmd != "serve" || cfg["server"]["tensor_core"].value_or(true)));
@@ -425,6 +443,7 @@ See docs/CLI.md for options and docs/SERVING.md for API examples.
         auto layout = automatic::layout(gpu, args.contains("--slots") ? number<int>(args.at("--slots")) : 0);
         cache_mib = automatic::cache_budget(mem, format, !hot, cache_mib);
         cfg = automatic::profile(dir, source, format, gpu, tensor_prefill, layout, cache_mib, hot);
+        cfg["server"].as_table()->insert_or_assign("draft_vocab", draft_vocab_name(draft_vocab));
         if (flags.contains("--shard-hot"))
             cfg["server"].as_table()->insert_or_assign("shard_hot", true);
         if (args.contains("--effort"))
@@ -490,6 +509,12 @@ See docs/CLI.md for options and docs/SERVING.md for API examples.
         options.stripe_mix = settings["stripe_mix"].value_or(false);
         options.scan_index = settings["scan_index"].value_or(false);
         options.batch_select = settings["batch_select"].value_or(false);
+        options.presence_top = settings["presence_top"].value_or(true);
+        options.group_decode = settings["group_decode"].value_or(true);
+        options.batch_pair = settings["batch_pair"].value_or(false);
+        s.draft_vocab = draft_vocab;
+        options.vision_on_second = s.vision && vision_device == 1;
+        options.reduced_draft = s.draft_vocab != DraftVocab::full;
         auto backend = resident(model, table, s.slots, flags.contains("--host"), s.extended, hot, shard,
                                 tensor_prefill, options);
         auto vision = s.vision ? make_vision(primary, vision_device) : nullptr;
@@ -553,6 +578,7 @@ See docs/CLI.md for options and docs/SERVING.md for API examples.
             return 0;
         }
         auto s = Sampling::qwen(!chat || effort != "off");
+        s.draft_vocab = draft_vocab;
         s.long_kv = allow_long;
         s.tensor_core = tensor_prefill;
         if (args.contains("--temperature"))

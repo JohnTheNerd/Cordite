@@ -1109,6 +1109,29 @@ int PromptLookup::continuation(const std::vector<int> &ids, int needed) const {
         return -1;
     return std::equal(suffix, suffix + span, ids.data() + pos - span) ? pos : -1;
 }
+const char *draft_vocab_name(DraftVocab mode) {
+    switch (mode) {
+    case DraftVocab::full: return "full";
+    case DraftVocab::small: return "70k";
+    case DraftVocab::wide: return "103k";
+    case DraftVocab::prompt: return "prompt";
+    case DraftVocab::adaptive: return "adaptive";
+    }
+    throw std::runtime_error("Invalid draft vocabulary");
+}
+DraftVocab parse_draft_vocab(const std::string &name) {
+    if (name == "full")
+        return DraftVocab::full;
+    if (name == "70k")
+        return DraftVocab::small;
+    if (name == "103k")
+        return DraftVocab::wide;
+    if (name == "prompt")
+        return DraftVocab::prompt;
+    if (name == "adaptive")
+        return DraftVocab::adaptive;
+    throw std::runtime_error("Expected draft_vocab full, 70k, 103k, prompt or adaptive");
+}
 // Qwen/Qwen4-35B-A3B generation presets. Keep the internal probe and
 // teacher-forcing defaults separate from user-facing generation.
 Sampling Sampling::qwen(bool thinking) {

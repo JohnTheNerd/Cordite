@@ -171,6 +171,10 @@ vision = true
 long_kv = true
 prepare_prefill = true
 group_verify = true
+group_decode = true
+presence_top = true
+draft_vocab = "adaptive"
+batch_pair = false
 shard_draft = true
 stripe_mix = true
 scan_index = true
@@ -205,6 +209,10 @@ tensor_core = true
 hot_mib = 0
 prepare_prefill = true
 group_verify = true
+group_decode = true
+presence_top = true
+draft_vocab = "adaptive"
+batch_pair = false
 shard_draft = true
 stripe_mix = true
 scan_index = true
@@ -222,8 +230,15 @@ See [state memory per slot](ARCHITECTURE.md#queueing-and-reuse).
 | `engram_format`, `engram_compressed_bytes` | `bf16`, 28,215,158,784 |
 | `engram_host_capacity_rows` | 160,003,584 |
 | `engram_capacity_mib`, `engram_hot_mib`, `engram_device_rows` | 154 MiB available per card, 0 allocated for hot rows, 0 device rows |
+| `draft_vocab` | `adaptive` |
 | `tensor_prefill_rows`, `kv_storage` | 8,192 and `bf16` in the short tier |
 | `max_running_requests`, `context_length`, `supports_vision` | 8, 1,048,576, `true` |
+
+Reduced draft heads add two graphs per active KV layout. With NVLink
+and spare space Cordite can copy 256.25 MiB of rows to GPU 1 to balance
+projection work. It can also use local rows without that copy. Only
+the balanced path has been timed. Use `draft_vocab = "full"` to skip
+the graphs and the copy. A request override changes coverage only.
 
 The planner can select a smaller cache or two slots when memory is
 tight. In particular, a 32 GiB machine running other applications
@@ -237,6 +252,10 @@ limits above. Start with the [small-cache example](../example.toml)
 on other machines. The full profile can leave less than 0.5 GiB free
 on one card. Display workloads and other allocations can exhaust that
 margin.
+
+The profile below explicitly selects full drafts and disables GPU
+presence and grouping at widths four to seven to reproduce the earlier
+settings. These choices differ from the current defaults.
 
 The following is a complete configuration. Save it as a separate
 `local-fp8.toml` in the project root. Replace the model directory
@@ -268,6 +287,10 @@ pool_only = true
 prepare_prefill = true
 shard_draft = true
 group_verify = true
+group_decode = false
+presence_top = false
+draft_vocab = "full"
+batch_pair = false
 stripe_mix = true
 scan_index = true
 batch_select = true

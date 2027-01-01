@@ -1,4 +1,5 @@
 #include "scheduler.hpp"
+#include "draft_policy.hpp"
 #include "prefix.hpp"
 #include <algorithm>
 #include <cmath>
@@ -41,14 +42,36 @@ struct Slot {
     std::mt19937_64 rng;
     std::vector<int> ids;
     std::map<int, int> seen;
+    std::unique_ptr<PresenceMask> presence;
     std::optional<PromptLookup> lookup;
     DraftWindow window;
+    DraftPolicy draft;
+    bool adaptive = false, copying = false, copy_hit = false;
+    int cooldown = 0;
+
+    // Only the current request can supply proposals. Bound the generated
+    // history scan and use the existing index for distant prompt matches.
+    int copy_source(int depth) {
+        if (!copying)
+            return -1;
+        if (cooldown) {
+            --cooldown;
+            return -1;
+        }
+        int size = int(ids.size()), span = copy_hit ? 4 : 16;
+        for (int end = size - depth; end >= std::max(span, size - 4096); --end)
+            if (ids[end - 1] == ids.back() &&
+                std::equal(ids.end() - span, ids.end(), ids.begin() + end - span))
+                return end;
+        return lookup->continuation(ids, depth);
+    }
     int rounds = 0;
     bool mtp = false, compact = false;
     double uniform() { return std::generate_canonical<double, 53>(rng); }
     Input input(int p) const {
         Input x{number, base, p, state, ids.data(), int(ids.size()), {}, {}};
         x.compact = compact && job->tool_tokens.empty();
+        x.presence = presence.get();
         const auto &media = job->media;
         if (!media.positions.empty()) {
             auto at = [&](int i) {
@@ -88,6 +111,8 @@ struct Slot {
     void emit(int token, Stats &stats) {
         auto &j = *job;
         seen[token]++;
+        if (presence)
+            presence->add(token);
         bool done = (!j.ignore_eos && (token == eos || token == im_end)) ||
                     std::find(j.stops.begin(), j.stops.end(), token) != j.stops.end();
         if (!j.generated++) {
@@ -166,6 +191,7 @@ struct Scheduler::Impl {
         s.ids.clear();
         s.lookup.reset();
         s.seen.clear();
+        s.presence.reset();
         j->complete(failed);
     }
     int span_end(const Slot &s) const {
@@ -479,10 +505,30 @@ struct Scheduler::Impl {
         s.state = 0;
         s.window = {};
         s.rounds = 0;
-        s.compact = gpu.supports_shortlists() && !j->constrain && !j->sampling.penalized() &&
-                    (j->sampling.temperature == 0 || j->sampling.top_k <= keep);
+        const auto &sampling = j->sampling;
+        bool small = gpu.supports_shortlists() && !j->constrain &&
+                     (sampling.temperature == 0 || sampling.top_k <= keep);
+        // A tool transition can end a compact round early and change RNG
+        // consumption. Preserve the existing full-logit path for those jobs.
+        if (small && gpu.supports_presence() && sampling.presence && !sampling.frequency &&
+            sampling.repetition == 1 && !j->tool_step && j->tool_tokens.empty()) {
+            s.presence = std::make_unique<PresenceMask>();
+            s.presence->amount = sampling.presence;
+        }
+        s.compact = small && (!sampling.penalized() || s.presence);
         s.mtp = !j->constrain && j->media.patches.empty();
-        if (j->sampling.lookup)
+        s.draft = {};
+        s.draft.head = DraftVocab::full;
+        s.adaptive = s.copying = s.copy_hit = false;
+        s.cooldown = 0;
+        if (s.mtp && s.compact && !j->tool_step && j->tool_tokens.empty()) {
+            if (gpu.supports_reduced_draft()) {
+                s.draft.start(j->prompt, sampling.draft_vocab);
+                s.adaptive = sampling.draft_vocab == DraftVocab::adaptive;
+            }
+            s.copying = sampling.history_copy;
+        }
+        if (sampling.lookup || s.copying)
             s.lookup.emplace(j->prompt);
         if (s.terminal_width) {
             std::array<Input, 4> group;
@@ -563,8 +609,17 @@ struct Scheduler::Impl {
         auto &j = *s.job;
         auto saved = s.rng;
         std::array<Distribution, 4> proposals;
+        int from_copy = s.copy_source(depth);
+        if (from_copy >= 0)
+            stats.copy_rounds++;
         for (int i = 0; i < depth; i++) {
-            if (i == 1 && s.lookup) {
+            if (from_copy >= 0) {
+                int id = s.ids[from_copy + i];
+                s.ids.push_back(id);
+                proposals[i] = {{id}, {1.}};
+                continue;
+            }
+            if (i == 1 && j.sampling.lookup && s.lookup) {
                 int from = s.lookup->continuation(s.ids, depth - i);
                 if (from >= 0) {
                     for (int k = i; k < depth; k++) {
@@ -579,6 +634,14 @@ struct Scheduler::Impl {
             // The draft distribution is only a proposal. Apply grammar state
             // to each target after the preceding tokens have been accepted.
             x.compact = s.compact;
+            x.proposals = i;
+            x.draft_head = s.draft.head;
+            if (x.draft_head == DraftVocab::small)
+                stats.draft_small_calls++;
+            else if (x.draft_head == DraftVocab::wide)
+                stats.draft_wide_calls++;
+            else
+                stats.draft_full_calls++;
             proposals[i] = s.probs(gpu.run(Pass::draft, {&x, 1}, i ? -1 : 8 + s.number), i,
                                      false, true);
             int id = proposals[i].draw(s.uniform());
@@ -591,8 +654,10 @@ struct Scheduler::Impl {
         if (!j.sampling.rejection)
             s.rng = saved;
         std::array<Input, 5> rows;
-        for (int k = 0; k <= depth; k++)
+        for (int k = 0; k <= depth; k++) {
             rows[k] = s.input(s.pos + k);
+            rows[k].proposals = k;
+        }
         auto logits = gpu.run(Pass::verify, {rows.data(), size_t(depth + 1)});
         if (gpu.hot.sharded)
             update_hot();
@@ -605,6 +670,8 @@ struct Scheduler::Impl {
                 token = verify_sample(s.ids[s.pos + k + 1], proposals[k], target, u, s.uniform());
             } else
                 token = target.draw(s.uniform());
+            if (s.adaptive)
+                s.draft.observe(target);
             s.emit(token, stats);
             used++;
             // A shortlist can omit every allowed token. End the round at
@@ -616,6 +683,9 @@ struct Scheduler::Impl {
                 break;
             }
         }
+        s.copy_hit = from_copy >= 0 && used == depth + 1;
+        if (from_copy >= 0 && used == 1)
+            s.cooldown = 4;
         stats.rounds++;
         stats.proposed += depth;
         stats.accepted += used - 1;
@@ -666,7 +736,7 @@ struct Scheduler::Impl {
             first += !ready[i]->job->generated;
         for (int offset = 0; offset < n;) {
             int width = n - offset;
-            if (n <= 2)
+            if (n <= 2 && !gpu.batch_pair())
                 width = 1;
             if (width == 1) {
                 auto &s = *ready[offset];

@@ -9,6 +9,13 @@ For setup and supported examples see [Serving](SERVING.md). Use the
 [diagnostic counters](SERVING.md#diagnosing-a-messages-request) to
 distinguish a validation error from a completed turn with no answer.
 
+**December 31 serving update.** Eligible MTP requests now default to
+adaptive draft coverage. This is independent of reasoning effort.
+A fixed seed can produce a different response when coverage or
+concurrency changes. For [Cordite-specific controls](SERVING.md#decode-scheduling)
+use the Chat Completions request body or native `sampling_params`.
+The SDK inventory below retains its original scope.
+
 ## What to check first
 
 | Client assumption | Current behavior | Integration advice |

@@ -447,7 +447,7 @@ struct Request {
         media.delta = pos - int(job.prompt.size());
     }
 };
-void configure(Job &j, Json b, bool direct, bool raw, const Tokenizer &tok) {
+void configure(Job &j, Json b, bool direct, bool raw, const Tokenizer &tok, DraftVocab vocab_mode) {
     auto &s = j.sampling;
     for (auto it = b.begin(); it != b.end();)
         if (it->is_null())
@@ -467,6 +467,13 @@ void configure(Job &j, Json b, bool direct, bool raw, const Tokenizer &tok) {
     }
     try {
         s = request_sampling(b, !direct);
+        s.draft_vocab = b.contains("draft_vocab") ? parse_draft_vocab(b.at("draft_vocab").get<Str>())
+                                                  : vocab_mode;
+        s.history_copy = b.value("history_copy", false);
+        s.lookup = b.value("prompt_lookup", false);
+        require(vocab_mode != DraftVocab::full || s.draft_vocab == DraftVocab::full,
+                "Reduced draft graphs are disabled");
+        require(!s.history_copy || !s.lookup, "Conflicting copy policies");
     } catch (const std::exception &) {
         throw RequestError(RequestError::sampling);
     }
@@ -474,7 +481,6 @@ void configure(Job &j, Json b, bool direct, bool raw, const Tokenizer &tok) {
     s.depth = 0;
     s.staged = true;
     s.rejection = b.value("speculative_rejection", true);
-    s.lookup = b.value("prompt_lookup", false);
     j.ignore_eos = raw && b.value("ignore_eos", false);
     j.stops = b.value("stop_token_ids", Ids{});
     if (b.value("n", 1) != 1 || b.contains("logit_bias") || b.contains("logprobs"))
@@ -680,6 +686,7 @@ Json Api::process(const Str &route, Json b, Sink &sink, nlohmann::ordered_json o
                 {"kv_storage", stats.long_kv.load() ? "fp8_e5m2" : "bf16"},
                 {"max_running_requests", cfg.slots},
                 {"supports_vision", vision != nullptr},
+                {"draft_vocab", draft_vocab_name(cfg.draft_vocab)},
                 {"prefix_cache", cfg.prefix_cache},
                 {"active_requests", stats.active.load()},
                 {"waiting_requests", stats.waiting.load()},
@@ -764,6 +771,10 @@ Json Api::process(const Str &route, Json b, Sink &sink, nlohmann::ordered_json o
         metric("mtp_rounds_total", stats.rounds);
         metric("mtp_proposed_tokens_total", stats.proposed);
         metric("mtp_accepted_tokens_total", stats.accepted);
+        metric("mtp_draft_70k_total", stats.draft_small_calls);
+        metric("mtp_draft_103k_total", stats.draft_wide_calls);
+        metric("mtp_draft_full_total", stats.draft_full_calls);
+        metric("mtp_copy_rounds_total", stats.copy_rounds);
         metric("engram_prefill_reads_total", stats.prefill_reads);
         metric("engram_uring_reads_total", stats.uring_reads);
         metric("engram_staged_tokens_total", stats.staged_tokens);
@@ -871,7 +882,7 @@ Json Api::process(const Str &route, Json b, Sink &sink, nlohmann::ordered_json o
         auto job = std::make_shared<Job>();
         auto &j = *job;
         stage = RequestError::format;
-        configure(j, params, effort == "off", raw, tok);
+        configure(j, params, effort == "off", raw, tok, cfg.draft_vocab);
         if (!j.unbounded)
             j.count -= prior.generated;
         j.salt = b.value("cache_salt", "");
