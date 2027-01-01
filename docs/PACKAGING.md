@@ -3,7 +3,7 @@
 ## Linux SM86 release
 
 The [release workflow](../.github/workflows/release.yml) builds the tip
-of each push to `master` on a GitHub-hosted Ubuntu 24.04 x86-64 runner.
+of each push to `main` on a GitHub-hosted Ubuntu 24.04 x86-64 runner.
 It publishes tag `sm86-<full commit SHA>` after its build and offline tests
 pass. A manual workflow run produces test artifacts only. The build has
 read-only repository access. Only the separate release job can write.
@@ -116,7 +116,7 @@ directory. Review the staged contents before committing. Include the
 dotfiles and both workflows. Review the release trigger before the first push.
 
 ~~~sh
-git init -b master
+git init -b main
 mkdir -p dist
 scripts/source.sh > dist/Cordite.tar.gz
 git add -- .
